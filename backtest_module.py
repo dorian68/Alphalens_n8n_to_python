@@ -3242,6 +3242,14 @@ def _flatten_trade_fields(data: Dict[str, Any]) -> Dict[str, Any]:
     out["sl_tp_risk_appetite"] = sl_tp_model.get("risk_appetite")
     out["sl_tp_friction_sigma"] = sl_tp_model.get("friction_sigma")
     out["sl_tp_unit"] = sl_tp_model.get("unit")
+    # Surface EV diagnostics (method=surface_ev): kept flat so the trades CSV/JSON
+    # can be used directly for probability calibration (predicted vs realized).
+    out["sl_tp_prob_tp_before_sl"] = sl_tp_model.get("prob_tp_before_sl")
+    out["sl_tp_expected_value"] = sl_tp_model.get("expected_value")
+    out["sl_tp_expected_value_r"] = sl_tp_model.get("expected_value_r")
+    out["sl_tp_min_prob_constraint"] = sl_tp_model.get("min_prob_constraint")
+    out["sl_tp_target_prob"] = sl_tp_model.get("target_prob")
+    out["sl_tp_sl_sigma"] = sl_tp_model.get("sl_sigma")
 
     regime = out.pop("regime", None)
     if not isinstance(regime, dict):
