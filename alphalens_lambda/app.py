@@ -51,6 +51,15 @@ SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 CEREBRAS_API_KEY = os.environ["CEREBRAS_API_KEY"]
 
+
+def _supabase_auth_headers() -> dict:
+    """Supabase edge functions (forecast-proxy / surface-proxy) reject
+    requests without an Authorization header (401)."""
+    token = os.environ.get("ALPHALENS_SURFACE_TOKEN") or SUPABASE_KEY
+    if not token:
+        return {}
+    return {"Authorization": f"Bearer {token}", "apikey": token}
+
 # supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 test_variable = ""
@@ -671,6 +680,7 @@ Correct for timeframe = "4h":
 
     start = time.time()
     FORECAST_URL = "https://jqrlegdulnnrpiixiecf.supabase.co/functions/v1/forecast-proxy"
+    auth_headers = _supabase_auth_headers()
 
     # -----------------------------
     # 1️⃣ Input validation (CRITICAL)
@@ -720,7 +730,7 @@ Correct for timeframe = "4h":
     # -----------------------------
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(FORECAST_URL, json=payload)
+            response = await client.post(FORECAST_URL, json=payload, headers=auth_headers or None)
 
         elapsed = time.time() - start
 
@@ -869,7 +879,7 @@ async def surface_probability_aws_api(
         # print("*********************************************************************************************")
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
-            r = await client.post(SURFACE_URL, json=payload)
+            r = await client.post(SURFACE_URL, json=payload, headers=_supabase_auth_headers() or None)
             elapsed = time.time() - start
 
             if r.status_code != 200:

@@ -1,3 +1,9 @@
 # Backtest caches and artifacts
 backtest_cache/
 market_data/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.pytest_tmp/

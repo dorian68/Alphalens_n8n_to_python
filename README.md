@@ -88,6 +88,18 @@ This engine produces a `TradeSetup` (direction, entry, stop, take_profits, horiz
 - `gen-mode llm`: LLM generates full JSON (direction, entry, stop, take_profits). Prompt inputs include symbol/timeframe/as_of, market_features (SMA/ATR/etc), forecast_data (if available), and macro_context (news/econ/ABCG if enabled). Default model is `gpt-4.1-mini` (override with `--llm-model`).
 - `gen-mode forecast`: steps: (1) forecast provides candidates (direction, entry, horizon, confidence, risk_appetite). (2) select a candidate by target horizon derived from timeframe (independent of risk_appetite), using confidence as a tiebreaker. (3) reconstruct SL/TP using a standardized method: risk unit = ATR if available, otherwise forecast sigma (vol) times entry. Multipliers by risk_appetite: conservative (SL 1.0x / TP 1.5x), moderate (2.25x / 2.5x), aggressive (5.0x / 3.5x). Apply friction (timeframe + asset class) to widen SL/TP. If ATR and sigma are both missing, the trade is ignored.
 
+**TP/SL Surface Optimization (EV mode)**
+In `gen-mode forecast`, `--surface-mode live|replay` switches SL/TP selection from the ATR/sigma multipliers to an expected-value optimization on the Monte Carlo probability surface:
+- For each surface cell (probability p of hitting TP before SL, with its TP/SL levels), the engine computes `EV = p * tp_dist - (1 - p) * sl_dist - round_trip_costs` (costs from `--fee-bps`/`--slippage-bps`).
+- The risk appetite is a minimum-probability constraint: `conservative` requires p >= 0.70, `moderate` p >= 0.55, `aggressive` unconstrained.
+- The cell with the highest positive EV wins; if no eligible cell has EV > 0, the trade falls back to the ATR/sigma multiplier method (EV gate).
+- The chosen probability and EV are recorded in `sl_tp_model` (`method=surface_ev`, `prob_tp_before_sl`, `expected_value_r`) for calibration analysis.
+- Surfaces are cached per bar and direction under `backtest_cache/surface_<direction>/`; `replay` reads cache only.
+- Auth: the Surface API requires an Authorization header; set `SUPABASE_KEY` (or `ALPHALENS_SURFACE_TOKEN`) in the environment.
+- The backtest sends `as_of` with each request; the local Surface API (alphalens_trade_generation) honors it by truncating the price frame, so historical surfaces are lookahead-free. If the REMOTE deployed proxy still runs an older engine that ignores `as_of`, live surfaces fetched during a historical backtest embed lookahead — redeploy the engine or use `--surface-mode replay` with a forward-built cache.
+- Surface cells can be `null` in `tp_sigma`: the engine flags target probabilities unreachable within the TP search bracket; the EV optimizer skips them automatically.
+- Options: `--surface-url`, `--surface-paths` (default 3000), `--surface-dof` (default 3.0).
+
 **Forecast Backend and Model Selection**
 - `remote`: model lives in the remote service (not visible here).
 - `local_app`: imports `app.py` but still calls the remote forecast-proxy.
@@ -147,10 +159,24 @@ Important note: `local_engine` imports `inference_api.py` and requires the engin
 **Backtest Assumptions (Notional and Sizing)**
 - No sizing or initial capital by default: each trade equals 1 unit of the base asset. Example: on `BTC/USD`, 1 trade = 1 BTC, pnl is USD per BTC.
 - `net_pnl` is the sum of unit pnl (no compounding).
-- No fees, funding, slippage, spread, or latency modeled.
+- Transaction costs are configurable: `--fee-bps` (fee per side, basis points) and `--slippage-bps` (slippage/half-spread per side). Both default to 0 for backward compatibility; set them for realistic results (e.g. `--fee-bps 5 --slippage-bps 2` for crypto). Costs are deducted from pnl and from R-multiples. Funding and latency are still not modeled.
 - Fill uses OHLC bars. Entry is limit in forecast mode (filled if `low <= entry <= high`). If SL and TP are touched in the same bar, priority follows `--fill-policy` (`sl_first` by default).
+- On the limit-fill bar itself, a TP touch only counts if the bar close confirms beyond the TP (the intra-bar extreme may have printed before the entry was touched); SL touches always count. This removes a lookahead bias that previously credited TPs reached before the entry fill.
+- R-multiples are always measured against the initial risk distance (`|entry - initial stop|`), even after trailing/break-even moves the stop. A profitable trailing-stop exit therefore reports a positive R.
+- Timeout exits occur at the close of the last bar actually held (at most `max_hold_bars` bars).
 - Default conditions if not overridden: `--warmup-bars=50`, `--decision-every=1`, `--horizons="auto"` so `--max-hold-bars` = max(horizons), `--position-mode=one_at_time`.
 - `risk-appetite` does not affect horizon selection. It only adjusts SL/TP and trailing/break-even (see `_management_for_risk_appetite` in `..\backtest_module.py`).
+
+**Performance Metrics (Definitions)**
+- `sharpe` / `sortino`: per-trade ratios computed on equity returns (`pnl / equity_before_trade`); they require `--initial-capital`. `sortino` uses the downside deviation versus 0 over all returns.
+- `sharpe_annual` / `sortino_annual`: annualized using the realized trade frequency (`sqrt(trades_per_year)`, IID-trade approximation); `trades_per_year` is reported alongside.
+- `max_drawdown_pct`: maximum over time of `drawdown_t / peak_t` (measured against the prevailing peak, not the end-of-backtest peak).
+- `total_return_pct` and `cagr`: reported when `--initial-capital` is set.
+
+**Position Sizing (Units)**
+- `--risk-per-trade-pct` is in percent (2 = 2% of capital risked per trade) for `fixed_fractional`.
+- `--target-vol` is an ANNUALIZED volatility target in decimal (0.15 = 15%) for `vol_target`. Realized/forecast per-bar volatility is annualized internally using the timeframe and asset class (crypto 24/7, FX/commodities ~252 days) before scaling.
+- Without `--target-vol`, `vol_target` mode scales exposure by `min(1, realized_vol / forecast_vol)` — it de-risks on vol spikes and never levers up.
 
 **Parallelism (Multiprocessing and Multithreading)**
 - `--batch-parallel` enables multiprocessing across batches. Each worker runs `_run_backtest_core()` for its window. `--batch-workers` controls process count (default `cpu_count - 1`).

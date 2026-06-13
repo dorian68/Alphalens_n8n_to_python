@@ -208,7 +208,9 @@ def _atr_pct(df: pd.DataFrame, window: int) -> Optional[np.ndarray]:
         [(high - low).abs(), (high - prev_close).abs(), (low - prev_close).abs()],
         axis=1,
     ).max(axis=1)
-    atr = tr.rolling(window=window, min_periods=1).mean()
+    # Require a full window: partial-window ATRs at the start of the frame
+    # contaminate the median used for the volatility-expansion ratio.
+    atr = tr.rolling(window=window, min_periods=min(window, len(tr))).mean()
     close_safe = close.replace(0.0, np.nan)
     atr_pct = (atr / close_safe).to_numpy(dtype=float)
     return atr_pct

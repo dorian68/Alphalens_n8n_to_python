@@ -68,6 +68,17 @@ def _load_env(env_file: Optional[Path]) -> None:
     if _load_dotenv is not None:
         _load_dotenv(dotenv_path=path, override=False)
         return
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 # -----------------------------
 # Date helpers
@@ -123,17 +134,6 @@ def _filter_bars_by_date(
             continue
         filtered.append(b)
     return filtered
-    if not path.exists():
-        return
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
 
 # -----------------------------
 # Data structures
@@ -769,27 +769,6 @@ def _extract_forecast_asof_dt(forecast_data: Dict[str, Any]) -> Optional[datetim
             return dt
     return None
 
-def _extract_forecast_metadata(forecast_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    if not isinstance(forecast_data, dict):
-        return None
-    candidates = [
-        ["data", "metadata"],
-        ["data", "data", "metadata"],
-        ["metadata"],
-    ]
-    cur: Any
-    for path in candidates:
-        cur = forecast_data
-        for key in path:
-            if not isinstance(cur, dict):
-                cur = None
-                break
-            cur = cur.get(key)
-        if isinstance(cur, dict):
-            return cur
-    return None
-
-
 def _augment_regime_info(
     regime: Optional[Dict[str, Any]],
     metadata: Optional[Dict[str, Any]],
@@ -1225,6 +1204,14 @@ def fetch_twelvedata_bars(
 # Forecast + Surface APIs
 # -----------------------------
 
+def _supabase_auth_headers() -> Dict[str, str]:
+    """Supabase edge functions reject requests without an Authorization
+    header (401). Build one from the environment when a key is available."""
+    token = os.environ.get("ALPHALENS_SURFACE_TOKEN") or os.environ.get("SUPABASE_KEY")
+    if not token:
+        return {}
+    return {"Authorization": f"Bearer {token}", "apikey": token}
+
 def forecast_aws_api(
     symbol: str,
     timeframe: str,
@@ -1260,10 +1247,11 @@ def forecast_aws_api(
         field = "asOf" if asof_field == "asOf" else "as_of"
         payload[field] = as_of
 
+    headers = _supabase_auth_headers()
     start = time.time()
     try:
         with httpx.Client(timeout=30) as client:
-            response = client.post(url, json=payload)
+            response = client.post(url, json=payload, headers=headers or None)
         elapsed = time.time() - start
         if response.status_code >= 400:
             return {
@@ -1356,6 +1344,7 @@ def surface_probability_aws_api(
     paths: int = 3000,
     dof: float = 3.0,
     surface_url: Optional[str] = None,
+    as_of: Optional[str] = None,
 ) -> Dict[str, Any]:
     if httpx is None:
         raise RuntimeError("httpx is required for surface_probability_aws_api.")
@@ -1380,11 +1369,15 @@ def surface_probability_aws_api(
         "target_prob": {"min": target_prob_min, "max": target_prob_max, "steps": target_prob_steps},
         "sl_sigma": {"min": sl_sigma_min, "max": sl_sigma_max, "steps": sl_sigma_steps},
     }
+    if as_of:
+        payload["as_of"] = as_of
+
+    headers = _supabase_auth_headers()
 
     start = time.time()
     try:
-        with httpx.Client(timeout=20) as client:
-            r = client.post(url, json=payload)
+        with httpx.Client(timeout=30) as client:
+            r = client.post(url, json=payload, headers=headers or None)
         elapsed = time.time() - start
         if r.status_code >= 400:
             return {
@@ -1564,6 +1557,290 @@ RISK_PROFILE_MULTIPLIERS = {
     "moderate": {"sl_mult": 2.25, "tp_mult": 2.5, "prob": 0.62},
     "aggressive": {"sl_mult": 5.0, "tp_mult": 3.5, "prob": 0.40},
 }
+
+# Risk appetite as an optimization constraint on the surface: minimum
+# P(TP hit before SL) a cell must satisfy to be eligible.
+RISK_PROFILE_MIN_PROB = {
+    "conservative": 0.70,
+    "moderate": 0.55,
+    "aggressive": 0.0,
+}
+
+# -----------------------------
+# TP/SL surface -> EV optimizer
+# -----------------------------
+
+_SURFACE_PROB_KEYS = (
+    "target_prob",
+    "prob_hit_tp_before_sl",
+    "prob_tp_first",
+    "probability",
+    "prob",
+    "p",
+)
+_SURFACE_TP_PRICE_KEYS = ("tp_price", "take_profit", "tp")
+_SURFACE_TP_DIST_KEYS = ("tp_distance", "tp_dist")
+_SURFACE_TP_SIGMA_KEYS = ("tp_sigma",)
+_SURFACE_SL_PRICE_KEYS = ("sl_price", "stop_loss", "sl")
+_SURFACE_SL_DIST_KEYS = ("sl_distance", "sl_dist")
+_SURFACE_SL_SIGMA_KEYS = ("sl_sigma",)
+
+
+def _iter_surface_cells(node: Any):
+    """Yield dicts that look like surface grid cells from nested JSON."""
+    if isinstance(node, dict):
+        has_prob = any(k in node for k in _SURFACE_PROB_KEYS)
+        has_level = any(
+            k in node
+            for k in (
+                _SURFACE_TP_PRICE_KEYS
+                + _SURFACE_TP_DIST_KEYS
+                + _SURFACE_TP_SIGMA_KEYS
+                + _SURFACE_SL_PRICE_KEYS
+                + _SURFACE_SL_DIST_KEYS
+                + _SURFACE_SL_SIGMA_KEYS
+            )
+        )
+        if has_prob and has_level:
+            yield node
+        for value in node.values():
+            yield from _iter_surface_cells(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _iter_surface_cells(value)
+
+
+def _cell_distance(
+    cell: Dict[str, Any],
+    *,
+    entry: float,
+    direction: str,
+    unit: Optional[float],
+    price_keys: tuple,
+    dist_keys: tuple,
+    sigma_keys: tuple,
+    is_tp: bool,
+) -> Optional[float]:
+    """Resolve a TP or SL distance (price units, > 0) from a surface cell."""
+    for key in price_keys:
+        price = _to_float(cell.get(key))
+        if price is not None and price > 0:
+            dist = price - entry
+            # The level must sit on the correct side of the entry.
+            if direction == "long":
+                ok = dist > 0 if is_tp else dist < 0
+            else:
+                ok = dist < 0 if is_tp else dist > 0
+            if ok:
+                return abs(dist)
+            return None
+    for key in dist_keys:
+        dist = _to_float(cell.get(key))
+        if dist is not None and dist > 0:
+            return dist
+    if unit is not None and unit > 0:
+        for key in sigma_keys:
+            mult = _to_float(cell.get(key))
+            if mult is not None and mult > 0:
+                return mult * unit
+    return None
+
+
+def _find_surface_matrix(node: Any) -> Optional[Dict[str, Any]]:
+    """Locate the native surface payload: parallel target_probs/sl_sigma arrays
+    plus a 2D tp_sigma matrix (rows = sl_sigma, cols = target_probs)."""
+    if isinstance(node, dict):
+        if all(k in node for k in ("target_probs", "sl_sigma", "tp_sigma")):
+            return node
+        for value in node.values():
+            found = _find_surface_matrix(value)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_surface_matrix(value)
+            if found is not None:
+                return found
+    return None
+
+
+def _find_numeric_in_tree(node: Any, key: str) -> Optional[float]:
+    if isinstance(node, dict):
+        if key in node:
+            val = _to_float(node[key])
+            if val is not None:
+                return val
+        for value in node.values():
+            found = _find_numeric_in_tree(value, key)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_numeric_in_tree(value, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _points_from_surface_matrix(
+    matrix: Dict[str, Any],
+    *,
+    entry: float,
+    sigma_ref: float,
+) -> List[Dict[str, float]]:
+    """Expand the engine's native matrix payload into grid points.
+
+    tp_sigma/sl_sigma are multiples of sigma_ref (fractional per-bar sigma);
+    distances in price units are mult * sigma_ref * entry, matching the
+    engine's level construction (sl_price = entry * (1 - sl_sigma*sigma_ref)).
+    """
+    probs = matrix.get("target_probs")
+    sls = matrix.get("sl_sigma")
+    tps = matrix.get("tp_sigma")
+    if not (isinstance(probs, list) and isinstance(sls, list) and isinstance(tps, list)):
+        return []
+    points: List[Dict[str, float]] = []
+    for i, sl_mult_raw in enumerate(sls):
+        sl_mult = _to_float(sl_mult_raw)
+        row = tps[i] if i < len(tps) else None
+        if sl_mult is None or sl_mult <= 0 or not isinstance(row, list):
+            continue
+        for j, prob_raw in enumerate(probs):
+            prob = _to_float(prob_raw)
+            tp_mult = _to_float(row[j]) if j < len(row) else None
+            if prob is None or not (0.0 < prob < 1.0):
+                continue
+            if tp_mult is None or tp_mult <= 0:
+                continue
+            points.append(
+                {
+                    "prob": prob,
+                    "tp_dist": tp_mult * sigma_ref * entry,
+                    "sl_dist": sl_mult * sigma_ref * entry,
+                    "sl_sigma": sl_mult,
+                    "target_prob": prob,
+                }
+            )
+    return points
+
+
+def _extract_surface_points(
+    surface_data: Any,
+    *,
+    entry: float,
+    direction: str,
+    unit: Optional[float],
+) -> List[Dict[str, float]]:
+    """Normalize a surface API response into (prob, tp_dist, sl_dist) points."""
+    matrix = _find_surface_matrix(surface_data)
+    if matrix is not None:
+        sigma_ref = _find_numeric_in_tree(surface_data, "sigma_ref")
+        if sigma_ref is not None and sigma_ref > 0:
+            matrix_points = _points_from_surface_matrix(
+                matrix, entry=entry, sigma_ref=sigma_ref
+            )
+            if matrix_points:
+                return matrix_points
+    points: List[Dict[str, float]] = []
+    for cell in _iter_surface_cells(surface_data):
+        prob = None
+        for key in _SURFACE_PROB_KEYS:
+            prob = _to_float(cell.get(key))
+            if prob is not None:
+                break
+        if prob is None or not (0.0 < prob < 1.0):
+            continue
+        tp_dist = _cell_distance(
+            cell,
+            entry=entry,
+            direction=direction,
+            unit=unit,
+            price_keys=_SURFACE_TP_PRICE_KEYS,
+            dist_keys=_SURFACE_TP_DIST_KEYS,
+            sigma_keys=_SURFACE_TP_SIGMA_KEYS,
+            is_tp=True,
+        )
+        sl_dist = _cell_distance(
+            cell,
+            entry=entry,
+            direction=direction,
+            unit=unit,
+            price_keys=_SURFACE_SL_PRICE_KEYS,
+            dist_keys=_SURFACE_SL_DIST_KEYS,
+            sigma_keys=_SURFACE_SL_SIGMA_KEYS,
+            is_tp=False,
+        )
+        if tp_dist is None or sl_dist is None:
+            continue
+        points.append(
+            {
+                "prob": prob,
+                "tp_dist": tp_dist,
+                "sl_dist": sl_dist,
+                "sl_sigma": _to_float(cell.get("sl_sigma")),
+                "target_prob": _to_float(cell.get("target_prob")),
+            }
+        )
+    return points
+
+
+def select_tp_sl_from_surface(
+    surface_data: Any,
+    *,
+    direction: str,
+    entry: float,
+    risk_appetite: str,
+    unit: Optional[float] = None,
+    cost_per_side_frac: float = 0.0,
+) -> Optional[Dict[str, Any]]:
+    """Pick the (SL, TP) pair maximizing expected value on the probability surface.
+
+    EV per unit of asset = p * tp_dist - (1 - p) * sl_dist - round_trip_cost.
+    The risk appetite acts as a minimum-probability constraint
+    (RISK_PROFILE_MIN_PROB); cells with EV <= 0 are rejected (EV gate).
+    Returns None when no eligible cell has positive expected value.
+    """
+    if entry is None or entry <= 0 or direction not in ("long", "short"):
+        return None
+    points = _extract_surface_points(
+        surface_data, entry=float(entry), direction=direction, unit=unit
+    )
+    if not points:
+        return None
+    ra = _normalize_risk_appetite(risk_appetite) or "moderate"
+    min_prob = RISK_PROFILE_MIN_PROB.get(ra, 0.55)
+    round_trip_cost = 2.0 * float(entry) * max(0.0, cost_per_side_frac)
+    best: Optional[Dict[str, Any]] = None
+    for pt in points:
+        if pt["prob"] < min_prob:
+            continue
+        ev = pt["prob"] * pt["tp_dist"] - (1.0 - pt["prob"]) * pt["sl_dist"] - round_trip_cost
+        if ev <= 0:
+            continue
+        if best is None or ev > best["ev"]:
+            best = {
+                "ev": ev,
+                "prob": pt["prob"],
+                "tp_dist": pt["tp_dist"],
+                "sl_dist": pt["sl_dist"],
+                "sl_sigma": pt.get("sl_sigma"),
+                "target_prob": pt.get("target_prob"),
+            }
+    if best is None:
+        return None
+    if direction == "long":
+        stop = float(entry) - best["sl_dist"]
+        tp = float(entry) + best["tp_dist"]
+    else:
+        stop = float(entry) + best["sl_dist"]
+        tp = float(entry) - best["tp_dist"]
+    if stop <= 0 or tp <= 0:
+        return None
+    best["stop"] = stop
+    best["take_profit"] = tp
+    best["ev_r"] = best["ev"] / best["sl_dist"] if best["sl_dist"] > 0 else None
+    best["min_prob_constraint"] = min_prob
+    return best
 
 def _extract_forecast_payload(forecast_data: Dict[str, Any]) -> Dict[str, Any]:
     if not forecast_data:
@@ -1857,6 +2134,8 @@ def _build_trade_from_candidate(
     market_features: Dict[str, Any],
     forecast_data: Dict[str, Any],
     regime: Optional[Dict[str, Any]] = None,
+    surface_data: Optional[Any] = None,
+    cost_per_side_frac: float = 0.0,
 ) -> Optional[TradeSetup]:
     direction = candidate.get("direction")
     entry = candidate.get("entry")
@@ -1874,6 +2153,48 @@ def _build_trade_from_candidate(
         unit = float(entry) * float(sigma)
 
     ra = _normalize_risk_appetite(risk_appetite) or "moderate"
+
+    # Preferred path: pick SL/TP by maximizing expected value on the
+    # probability surface (risk appetite = minimum-probability constraint,
+    # EV gate rejects negative-expectancy cells). Falls back to the ATR/sigma
+    # multipliers when the surface is missing or yields no positive-EV cell.
+    if surface_data is not None:
+        selection = select_tp_sl_from_surface(
+            surface_data,
+            direction=direction,
+            entry=float(entry),
+            risk_appetite=ra,
+            unit=unit,
+            cost_per_side_frac=cost_per_side_frac,
+        )
+        if selection is not None:
+            reason = (
+                f"risk_appetite={ra}; method=surface_ev; "
+                f"prob={round(selection['prob'], 4)}; ev_r={_safe_round(selection.get('ev_r'), 4)}"
+            )
+            sl_tp_model = {
+                "method": "surface_ev",
+                "risk_appetite": ra,
+                "prob_tp_before_sl": selection["prob"],
+                "expected_value": selection["ev"],
+                "expected_value_r": selection.get("ev_r"),
+                "min_prob_constraint": selection.get("min_prob_constraint"),
+                "sl_sigma": selection.get("sl_sigma"),
+                "target_prob": selection.get("target_prob"),
+            }
+            return TradeSetup(
+                direction=direction,
+                entry=float(entry),
+                stop=float(selection["stop"]),
+                take_profits=[float(selection["take_profit"])],
+                confidence=candidate.get("confidence"),
+                horizon_bars=candidate.get("horizon_bars"),
+                reason=reason,
+                entry_model=candidate.get("model") if isinstance(candidate.get("model"), dict) else None,
+                sl_tp_model=sl_tp_model,
+                regime=regime if isinstance(regime, dict) else None,
+            )
+
     profile = RISK_PROFILE_MULTIPLIERS.get(ra) or RISK_PROFILE_MULTIPLIERS["moderate"]
 
     friction = _friction_sigma(timeframe, symbol)
@@ -1918,6 +2239,8 @@ def trade_from_forecast(
     risk_appetite: str,
     market_features: Dict[str, Any],
     skip_range_regime: bool = False,
+    surface_provider: Optional[Any] = None,
+    cost_per_side_frac: float = 0.0,
 ) -> Optional[TradeSetup]:
     candidates = _extract_trade_candidates(forecast_data, timeframe)
     if not candidates:
@@ -1964,7 +2287,28 @@ def trade_from_forecast(
         ra = _normalize_risk_appetite(base.get("risk_appetite")) or "moderate"
     else:
         ra = _normalize_risk_appetite(risk_appetite) or "moderate"
-    return _build_trade_from_candidate(base, symbol, timeframe, ra, market_features, forecast_data, regime=regime)
+    surface_data = None
+    if surface_provider is not None:
+        try:
+            surface_data = surface_provider(
+                base.get("direction"),
+                base.get("entry"),
+                base.get("horizon_bars"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            _warn(f"Surface provider failed: {exc}")
+            surface_data = None
+    return _build_trade_from_candidate(
+        base,
+        symbol,
+        timeframe,
+        ra,
+        market_features,
+        forecast_data,
+        regime=regime,
+        surface_data=surface_data,
+        cost_per_side_frac=cost_per_side_frac,
+    )
 
 def _build_overlay_context(
     trade: Optional[TradeSetup],
@@ -2087,11 +2431,13 @@ def simulate_trade(
     entry_mode: str = "next_open",
     entry_expiry_bars: int = 1,
     management: Optional[Dict[str, float]] = None,
+    cost_per_side_frac: float = 0.0,
 ) -> Optional[TradeResult]:
     if entry_idx + 1 >= len(bars):
         return None
     entry_bar = bars[entry_idx + 1]
     entry_fill_idx = entry_idx + 1
+    limit_fill = False
     if entry_mode in ("limit_next_bar", "limit_window"):
         if trade.entry is None:
             return None
@@ -2106,145 +2452,68 @@ def simulate_trade(
             entry_fill_idx = fill_idx
             entry_bar = bars[entry_fill_idx]
             entry_price = trade.entry
+        limit_fill = True
     else:
         entry_price = entry_bar.open
     stop = trade.stop
     direction = trade.direction
     take_profit = trade.take_profits[0]
+    # Initial risk distance: R multiples must always be measured against the
+    # risk taken at entry, even after the stop is trailed or moved to break-even.
     r_dist = abs(entry_price - stop) if stop is not None else 0.0
+
+    def _make_result(exit_price: float, outcome: str, exit_bar: Bar, bar_i: int) -> TradeResult:
+        if direction == "long":
+            pnl = exit_price - entry_price
+        else:
+            pnl = entry_price - exit_price
+        if cost_per_side_frac > 0:
+            pnl -= (entry_price + exit_price) * cost_per_side_frac
+        r_mult = (pnl / r_dist) if r_dist > 0 else None
+        return TradeResult(
+            as_of=bars[entry_idx].ts,
+            entry_time=entry_bar.ts,
+            exit_time=exit_bar.ts,
+            direction=direction,
+            entry=entry_price,
+            stop=stop,
+            take_profit=take_profit,
+            exit_price=exit_price,
+            pnl=pnl,
+            r_multiple=r_mult,
+            outcome=outcome,
+            bars_held=bar_i - entry_fill_idx + 1,
+            confidence=trade.confidence,
+        )
+
     best_price = entry_price
+    last_checked_idx = entry_fill_idx
     for i in range(entry_fill_idx, min(entry_fill_idx + max_hold_bars, len(bars))):
         b = bars[i]
+        last_checked_idx = i
+        on_fill_bar = limit_fill and i == entry_fill_idx
         if direction == "long":
             hit_sl = b.low <= stop
             hit_tp = b.high >= take_profit
-            if hit_sl and hit_tp:
-                if fill_policy == "tp_first":
-                    exit_price = take_profit
-                    outcome = "tp"
-                else:
-                    exit_price = stop
-                    outcome = "sl"
-                pnl = exit_price - entry_price
-                r_mult = pnl / (entry_price - stop) if entry_price != stop else None
-                return TradeResult(
-                    as_of=bars[entry_idx].ts,
-                    entry_time=entry_bar.ts,
-                    exit_time=b.ts,
-                    direction=direction,
-                    entry=entry_price,
-                    stop=stop,
-                    take_profit=take_profit,
-                    exit_price=exit_price,
-                    pnl=pnl,
-                    r_multiple=r_mult,
-                    outcome=outcome,
-                    bars_held=i - entry_fill_idx + 1,
-                    confidence=trade.confidence,
-                )
-            if hit_tp:
-                exit_price = take_profit
-                pnl = exit_price - entry_price
-                r_mult = pnl / (entry_price - stop) if entry_price != stop else None
-                return TradeResult(
-                    as_of=bars[entry_idx].ts,
-                    entry_time=entry_bar.ts,
-                    exit_time=b.ts,
-                    direction=direction,
-                    entry=entry_price,
-                    stop=stop,
-                    take_profit=take_profit,
-                    exit_price=exit_price,
-                    pnl=pnl,
-                    r_multiple=r_mult,
-                    outcome="tp",
-                    bars_held=i - entry_fill_idx + 1,
-                    confidence=trade.confidence,
-                )
-            if hit_sl:
-                exit_price = stop
-                pnl = exit_price - entry_price
-                r_mult = pnl / (entry_price - stop) if entry_price != stop else None
-                return TradeResult(
-                    as_of=bars[entry_idx].ts,
-                    entry_time=entry_bar.ts,
-                    exit_time=b.ts,
-                    direction=direction,
-                    entry=entry_price,
-                    stop=stop,
-                    take_profit=take_profit,
-                    exit_price=exit_price,
-                    pnl=pnl,
-                    r_multiple=r_mult,
-                    outcome="sl",
-                    bars_held=i - entry_fill_idx + 1,
-                    confidence=trade.confidence,
-                )
+            if on_fill_bar and hit_tp:
+                # Intra-bar ordering is unknown on the limit-fill bar: the TP
+                # extreme may have printed before the entry was touched. Only
+                # count the TP if the close confirms price traversed it after
+                # the fill (close beyond TP implies a post-low up-cross).
+                hit_tp = b.close >= take_profit
         else:
             hit_sl = b.high >= stop
             hit_tp = b.low <= take_profit
-            if hit_sl and hit_tp:
-                if fill_policy == "tp_first":
-                    exit_price = take_profit
-                    outcome = "tp"
-                else:
-                    exit_price = stop
-                    outcome = "sl"
-                pnl = entry_price - exit_price
-                r_mult = pnl / (stop - entry_price) if entry_price != stop else None
-                return TradeResult(
-                    as_of=bars[entry_idx].ts,
-                    entry_time=entry_bar.ts,
-                    exit_time=b.ts,
-                    direction=direction,
-                    entry=entry_price,
-                    stop=stop,
-                    take_profit=take_profit,
-                    exit_price=exit_price,
-                    pnl=pnl,
-                    r_multiple=r_mult,
-                    outcome=outcome,
-                    bars_held=i - entry_fill_idx + 1,
-                    confidence=trade.confidence,
-                )
-            if hit_tp:
-                exit_price = take_profit
-                pnl = entry_price - exit_price
-                r_mult = pnl / (stop - entry_price) if entry_price != stop else None
-                return TradeResult(
-                    as_of=bars[entry_idx].ts,
-                    entry_time=entry_bar.ts,
-                    exit_time=b.ts,
-                    direction=direction,
-                    entry=entry_price,
-                    stop=stop,
-                    take_profit=take_profit,
-                    exit_price=exit_price,
-                    pnl=pnl,
-                    r_multiple=r_mult,
-                    outcome="tp",
-                    bars_held=i - entry_fill_idx + 1,
-                    confidence=trade.confidence,
-                )
-            if hit_sl:
-                exit_price = stop
-                pnl = entry_price - exit_price
-                r_mult = pnl / (stop - entry_price) if entry_price != stop else None
-                return TradeResult(
-                    as_of=bars[entry_idx].ts,
-                    entry_time=entry_bar.ts,
-                    exit_time=b.ts,
-                    direction=direction,
-                    entry=entry_price,
-                    stop=stop,
-                    take_profit=take_profit,
-                    exit_price=exit_price,
-                    pnl=pnl,
-                    r_multiple=r_mult,
-                    outcome="sl",
-                    bars_held=i - entry_fill_idx + 1,
-                    confidence=trade.confidence,
-                )
+            if on_fill_bar and hit_tp:
+                hit_tp = b.close <= take_profit
+        if hit_sl and hit_tp:
+            if fill_policy == "tp_first":
+                return _make_result(take_profit, "tp", b, i)
+            return _make_result(stop, "sl", b, i)
+        if hit_tp:
+            return _make_result(take_profit, "tp", b, i)
+        if hit_sl:
+            return _make_result(stop, "sl", b, i)
 
         if management and r_dist > 0:
             breakeven_r = management.get("breakeven_r")
@@ -2266,30 +2535,10 @@ def simulate_trade(
                     if trail_stop < stop:
                         stop = trail_stop
 
-    last_idx = min(entry_fill_idx + max_hold_bars, len(bars) - 1)
-    last_bar = bars[last_idx]
-    exit_price = last_bar.close
-    pnl = (exit_price - entry_price) if direction == "long" else (entry_price - exit_price)
-    r_mult = None
-    if direction == "long":
-        r_mult = pnl / (entry_price - stop) if entry_price != stop else None
-    else:
-        r_mult = pnl / (stop - entry_price) if entry_price != stop else None
-    return TradeResult(
-        as_of=bars[entry_idx].ts,
-        entry_time=entry_bar.ts,
-        exit_time=last_bar.ts,
-        direction=direction,
-        entry=entry_price,
-        stop=stop,
-        take_profit=take_profit,
-        exit_price=exit_price,
-        pnl=pnl,
-        r_multiple=r_mult,
-        outcome="timeout",
-        bars_held=last_idx - entry_fill_idx + 1,
-        confidence=trade.confidence,
-    )
+    # Timeout: exit at the close of the last bar actually held/checked so the
+    # trade never exits on a bar whose SL/TP was not evaluated.
+    last_bar = bars[last_checked_idx]
+    return _make_result(last_bar.close, "timeout", last_bar, last_checked_idx)
 
 def _management_for_risk_appetite(risk_appetite: str) -> Dict[str, float]:
     ra = _normalize_risk_appetite(risk_appetite) or "moderate"
@@ -2351,6 +2600,22 @@ def _apply_size_caps(
         return None
     return val
 
+def _bars_per_year(timeframe: Optional[str], symbol: Optional[str]) -> Optional[float]:
+    """Approximate number of bars per year for annualizing per-bar volatility.
+
+    Crypto trades ~24/7; FX and commodities ~24h on ~252 trading days.
+    """
+    if not timeframe:
+        return None
+    try:
+        minutes = _parse_timeframe(timeframe)
+    except Exception:
+        return None
+    asset = _asset_class_from_symbol(symbol or "")
+    minutes_per_year = 365.25 * 24 * 60 if asset == "crypto" else 252 * 24 * 60
+    return minutes_per_year / minutes
+
+
 def _compute_realized_vol(bars: List[Bar], window: int = 20) -> Optional[float]:
     if not bars or len(bars) < 2:
         return None
@@ -2382,6 +2647,8 @@ def compute_position_size(
     forecast_data: Optional[Dict[str, Any]] = None,
     target_vol: Optional[float] = None,
     vol_lookback: int = 20,
+    timeframe: Optional[str] = None,
+    symbol: Optional[str] = None,
 ) -> Dict[str, Any]:
     mode = _normalize_sizing_mode(sizing_mode)
     entry = _to_float(entry_price)
@@ -2425,16 +2692,27 @@ def compute_position_size(
             base_size = cap / entry
             scale: Optional[float] = None
             if vol_target is not None:
+                # target_vol is an ANNUALIZED volatility target (e.g. 0.15 for
+                # 15%); realized/forecast vols are per-bar and must be
+                # annualized before scaling, otherwise position sizes are off
+                # by ~sqrt(bars_per_year).
                 vol = forecast_vol or realized_vol
-                if vol and vol > 0:
-                    scale = vol_target / vol
+                ann_factor = _bars_per_year(timeframe, symbol)
+                if vol and vol > 0 and ann_factor and ann_factor > 0:
+                    vol_annual = vol * math.sqrt(ann_factor)
+                    scale = vol_target / vol_annual
+                elif vol and vol > 0:
+                    reason = "missing_timeframe_for_annualization"
                 else:
                     reason = "missing_vol"
             else:
+                # Without an explicit target, shrink exposure when forecast
+                # vol exceeds realized vol (dimensionless ratio); never lever
+                # up on a vol spike. With no usable vol signal, stay at 1x.
                 if realized_vol and forecast_vol and realized_vol > 0 and forecast_vol > 0:
-                    scale = forecast_vol / realized_vol
+                    scale = min(1.0, realized_vol / forecast_vol)
                 elif realized_vol and realized_vol > 0:
-                    scale = 1.0 / realized_vol
+                    scale = 1.0
                 else:
                     reason = "missing_vol"
             if scale is not None:
@@ -2703,6 +2981,7 @@ def compute_backtest_metrics(
         equity = cap
         peak = equity
         max_dd = 0.0
+        max_dd_pct = 0.0
         for p in pnl_vals:
             equity += p
             if equity > peak:
@@ -2710,8 +2989,10 @@ def compute_backtest_metrics(
             dd = peak - equity
             if dd > max_dd:
                 max_dd = dd
-        if peak > 0:
-            max_dd_pct = max_dd / peak
+            # Drawdown percentage must be measured against the peak prevailing
+            # at the time of the drawdown, not the end-of-backtest peak.
+            if peak > 0 and dd / peak > max_dd_pct:
+                max_dd_pct = dd / peak
 
     r_vals = _finite_values([t.r_multiple for t in trades if t.r_multiple is not None])
     avg_r = (sum(r_vals) / len(r_vals)) if r_vals else None
@@ -2782,11 +3063,12 @@ def compute_backtest_metrics(
     if returns and returns_vol is not None and returns_vol > 0:
         mean_ret = sum(returns) / len(returns)
         sharpe = mean_ret / returns_vol
-        neg = [r for r in returns if r < 0]
-        if len(neg) > 1:
-            neg_std = statistics.stdev(neg)
-            if neg_std > 0:
-                sortino = mean_ret / neg_std
+        # Sortino denominator is the downside deviation relative to the target
+        # (0), computed over ALL returns -- not the stdev of the losing subset
+        # around its own mean.
+        downside_sq = sum(min(r, 0.0) ** 2 for r in returns) / len(returns)
+        if downside_sq > 0:
+            sortino = mean_ret / math.sqrt(downside_sq)
         n = len(returns)
         if n >= 3:
             mean = mean_ret
@@ -2800,6 +3082,30 @@ def compute_backtest_metrics(
             if m2 > 0:
                 m4 = sum((r - mean) ** 4 for r in returns) / n
                 kurtosis = (m4 / (m2 ** 2)) - 3.0
+
+    # Per-trade Sharpe/Sortino are not comparable across backtests of
+    # different trade frequencies; annualize with the realized trade
+    # frequency (IID-trade approximation).
+    years = None
+    if backtest_start and backtest_end and backtest_end > backtest_start:
+        years = (backtest_end - backtest_start).total_seconds() / (365.25 * 24 * 3600.0)
+    trades_per_year = None
+    sharpe_annual = None
+    sortino_annual = None
+    if years is not None and years > 0 and returns:
+        trades_per_year = len(returns) / years
+        if sharpe is not None and trades_per_year > 0:
+            sharpe_annual = sharpe * math.sqrt(trades_per_year)
+        if sortino is not None and trades_per_year > 0:
+            sortino_annual = sortino * math.sqrt(trades_per_year)
+
+    total_return_pct = None
+    cagr = None
+    if cap is not None and cap > 0:
+        total_return_pct = net_pnl / cap
+        final_equity = cap + net_pnl
+        if years is not None and years > 0 and final_equity > 0:
+            cagr = (final_equity / cap) ** (1.0 / years) - 1.0
 
     sizes = _finite_values([t.position_size for t in trades if t.position_size is not None])
     avg_position_size = (sum(sizes) / len(sizes)) if sizes else None
@@ -2831,6 +3137,11 @@ def compute_backtest_metrics(
         "max_drawdown_pct": _safe_round(max_dd_pct, 6),
         "sharpe": _safe_round(sharpe, 6),
         "sortino": _safe_round(sortino, 6),
+        "sharpe_annual": _safe_round(sharpe_annual, 6),
+        "sortino_annual": _safe_round(sortino_annual, 6),
+        "trades_per_year": _safe_round(trades_per_year, 2),
+        "total_return_pct": _safe_round(total_return_pct, 6),
+        "cagr": _safe_round(cagr, 6),
         "returns_volatility": _safe_round(returns_vol, 6),
         "skew": _safe_round(skew, 6),
         "kurtosis": _safe_round(kurtosis, 6),
@@ -3255,6 +3566,16 @@ def _run_backtest_core(
     target_vol = _positive_float(getattr(args, "target_vol", None))
     vol_lookback = int(getattr(args, "vol_lookback", 20) or 20)
     sizing_warnings: set = set()
+    fee_bps = max(0.0, _to_float(getattr(args, "fee_bps", 0.0)) or 0.0)
+    slippage_bps = max(0.0, _to_float(getattr(args, "slippage_bps", 0.0)) or 0.0)
+    cost_per_side_frac = (fee_bps + slippage_bps) / 10000.0
+    surface_mode = str(getattr(args, "surface_mode", "off") or "off").strip().lower()
+    if surface_mode not in {"off", "live", "replay"}:
+        surface_mode = "off"
+    surface_url = str(getattr(args, "surface_url", "") or "").strip() or None
+    surface_paths = int(getattr(args, "surface_paths", 3000) or 3000)
+    surface_dof = float(getattr(args, "surface_dof", 3.0) or 3.0)
+    surface_warnings: set = set()
     entry_expiry_bars = max(1, int(args.entry_expiry_bars))
     log_progress_date = bool(getattr(args, "log_progress_date", False))
     overlay = None
@@ -3477,6 +3798,46 @@ def _run_backtest_core(
 
         market_features = compute_market_features(bars[: i + 1], window=args.feature_window)
 
+        surface_provider = None
+        if args.gen_mode == "forecast" and surface_mode != "off":
+            def surface_provider(direction, entry_price, horizon_bars, _as_of=as_of):
+                if direction not in ("long", "short"):
+                    return None
+                s_cache = cache_path(cache_dir, f"surface_{direction}", symbol, timeframe, _as_of)
+                cached = _read_json(s_cache)
+                if cached is not None:
+                    return cached
+                if surface_mode == "replay":
+                    return None
+                tf_minutes = _parse_timeframe(timeframe)
+                hb = horizon_bars if isinstance(horizon_bars, int) and horizon_bars > 0 else max(horizons)
+                resp = surface_probability_aws_api(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    direction=direction,
+                    methodology="research",
+                    target_prob_min=0.40,
+                    target_prob_max=0.85,
+                    target_prob_steps=7,
+                    sl_sigma_min=0.5,
+                    sl_sigma_max=3.0,
+                    sl_sigma_steps=7,
+                    horizon_hours=hb * tf_minutes / 60.0,
+                    entry_price=entry_price,
+                    paths=surface_paths,
+                    dof=surface_dof,
+                    surface_url=surface_url,
+                    as_of=_format_asof(_as_of),
+                )
+                if isinstance(resp, dict) and resp.get("status") == "ok":
+                    _write_json(s_cache, resp)
+                    return resp
+                err = resp.get("error_type", "unknown") if isinstance(resp, dict) else "unknown"
+                if err not in surface_warnings:
+                    _warn(f"Surface API unavailable ({err}); falling back to ATR/sigma multipliers.")
+                    surface_warnings.add(err)
+                return None
+
         trade: Optional[TradeSetup] = None
         if args.gen_mode == "forecast":
             if forecast_data:
@@ -3487,6 +3848,8 @@ def _run_backtest_core(
                     risk_appetite=args.risk_appetite,
                     market_features=market_features,
                     skip_range_regime=bool(getattr(args, "skip_range_regime", False)),
+                    surface_provider=surface_provider,
+                    cost_per_side_frac=cost_per_side_frac,
                 )
             else:
                 trade = None
@@ -3525,6 +3888,7 @@ def _run_backtest_core(
                 else entry_expiry_bars
             ),
             management=management if args.gen_mode == "forecast" else None,
+            cost_per_side_frac=cost_per_side_frac,
         )
 
         if result:
@@ -3543,6 +3907,8 @@ def _run_backtest_core(
                     forecast_data=forecast_data,
                     target_vol=target_vol,
                     vol_lookback=vol_lookback,
+                    timeframe=timeframe,
+                    symbol=symbol,
                 )
                 if size_info.get("skip"):
                     reason = size_info.get("reason") or "size_unavailable"
@@ -3995,6 +4361,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--forecast-url", default="", help="Override Forecast API URL.")
     p.add_argument(
+        "--surface-mode",
+        choices=["off", "live", "replay"],
+        default="off",
+        help=(
+            "Use the Monte Carlo TP/SL probability surface to select SL/TP by "
+            "maximizing expected value (forecast mode only). 'live' calls the "
+            "Surface API and caches results; 'replay' reads cache only; 'off' "
+            "keeps the ATR/sigma multiplier method (default)."
+        ),
+    )
+    p.add_argument("--surface-url", default="", help="Override Surface API URL.")
+    p.add_argument("--surface-paths", type=int, default=3000, help="Monte Carlo paths for the surface.")
+    p.add_argument("--surface-dof", type=float, default=3.0, help="Student-t degrees of freedom for the surface.")
+    p.add_argument(
         "--forecast-asof",
         default="",
         help="Override forecast as_of. Use 'bar' to use each bar timestamp, or ISO datetime/epoch for fixed.",
@@ -4078,13 +4458,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--target-vol",
         type=float,
         default=0.0,
-        help="Target per-period volatility for vol targeting (0 disables).",
+        help="Annualized volatility target for vol targeting, e.g. 0.15 for 15%% (0 disables).",
     )
     p.add_argument(
         "--vol-lookback",
         type=int,
         default=20,
         help="Lookback bars for realized volatility sizing.",
+    )
+    p.add_argument(
+        "--fee-bps",
+        type=float,
+        default=0.0,
+        help="Trading fee in basis points per side (e.g. 5 = 0.05%% per fill).",
+    )
+    p.add_argument(
+        "--slippage-bps",
+        type=float,
+        default=0.0,
+        help="Slippage/half-spread in basis points per side applied to fills.",
     )
     p.add_argument(
         "--record-runs",
