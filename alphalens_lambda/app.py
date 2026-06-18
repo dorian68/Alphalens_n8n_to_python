@@ -1,6 +1,7 @@
 # from json import tool
 import os
 import json
+import logging
 from tracemalloc import start
 import httpx
 import time
@@ -31,10 +32,22 @@ from typing import Optional, Literal, Dict, Any
 import time
 import httpx
 from langchain_core.tools import tool
+from alphalens_lambda.commentary_guardrails import (
+    build_commentary_context,
+    build_market_data_snapshot,
+    canonicalize_symbol,
+    normalize_twelve_data_interval,
+    sanitize_commentary_payload,
+    sanitize_secondary_source,
+)
+from alphalens_lambda.reports import report_graph
+from alphalens_lambda.reports.formatting import short_error as short_report_error
+from alphalens_lambda import usage_tracking
 
 
 load_dotenv()
 app = FastAPI(title="Direction AI Backend")
+logger = logging.getLogger(__name__)
 
 USE_ABCG = os.getenv("USE_ABCG", "false").lower() == "true"
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
@@ -362,6 +375,8 @@ class DirectionState(TypedDict):
     forecast_data: Optional[Dict[str,Any]]
     market_data: Optional[Dict[str,Any]]
     surface_data: Optional[Dict[str,Any]]
+    market_snapshot: Optional[Dict[str, Any]]
+    secondary_price_levels: Optional[List[Dict[str, Any]]]
 
     # handle ai trade generation
     isTradeQueued: Optional[bool]
@@ -576,13 +591,21 @@ ARTICLES:
             stream=True,
             max_completion_tokens=65000,
             temperature=0.1,
-            top_p=0.95
+            top_p=0.95,
+            stream_options={"include_usage": True}
         )
 
         res = ""
+        _usage = None
         for chunk in stream:
-            # print(chunk.choices[0].delta.content or "", end="")
-            res += chunk.choices[0].delta.content or ""
+            _u = getattr(chunk, "usage", None)
+            if _u is not None:
+                _usage = _u
+            # The final usage-only chunk has empty choices — guard against it.
+            if getattr(chunk, "choices", None):
+                res += chunk.choices[0].delta.content or ""
+        if _usage is not None:
+            usage_tracking.record_usage_obj(state.get("job_id"), _usage, "gpt-oss-120b")
 
     except Exception as e:
         error_reason = f"LLM invocation failed: {str(e)}"
@@ -603,7 +626,7 @@ ARTICLES:
     }
 
 @tool
-async def forecast_aws_api(symbol: str,timeframe: str,horizons: List[str],trade_mode: Optional[str] = "forward") -> Dict[str, Any]:
+async def forecast_aws_api(symbol: str,timeframe: str,horizons: List[int],trade_mode: Optional[str] = "forward") -> Dict[str, Any]:
     """
 Call the AWS forecast API to generate trade ideas and forecasts.
 This tool NEVER raises: all errors are returned as structured output.
@@ -720,12 +743,18 @@ Correct for timeframe = "4h":
         # 3️⃣ HTTP-level errors
         # -----------------------------
         if response.status_code >= 400:
+            remote_payload = None
+            try:
+                remote_payload = response.json()
+            except Exception:
+                remote_payload = None
             return {
                 "status": "error",
                 "error_type": "http_error",
                 "http_status": response.status_code,
                 "message": "Forecast API returned an error",
                 "response_text": response.text,
+                "response_json": remote_payload,
                 "payload_sent": payload,
                 "elapsed_sec": round(elapsed, 2),
             }
@@ -950,6 +979,7 @@ PARTNER:
         SystemMessage(content=system),
         HumanMessage(content=user)
     ])
+    usage_tracking.record_langchain(state.get("job_id"), resp, "gpt-4.1-mini")
 
     try:
         trade = json.loads(resp.content)
@@ -1141,6 +1171,7 @@ def planner_trade_agent(state: DirectionState):
     ]
 
     ai_msg = llm.invoke(messages)
+    usage_tracking.record_langchain(state.get("job_id"), ai_msg, "gpt-4.1-mini")
     # print("****************************************TRADE PLANNER ******************************************")
     # print(ai_msg)
     # print("****************************************TRADE PLANNER ******************************************")
@@ -1202,6 +1233,7 @@ def planner_agent(state: DirectionState):
     # print("Planner Agent messages:", messages)
 
     ai_msg = llm.invoke(messages)
+    usage_tracking.record_langchain(state.get("job_id"), ai_msg, "gpt-4.1-mini")
     print("*****************************************************")
     print("planner_agenthas been called")
     print("*****************************************************")
@@ -1321,7 +1353,9 @@ def planner_market_data(state):
             """),
     ]
 
-    return {"messages": [llm.invoke(messages)]}
+    _ai = llm.invoke(messages)
+    usage_tracking.record_langchain(state.get("job_id"), _ai, "gpt-4.1-mini")
+    return {"messages": [_ai]}
 
 def planner_forecast(state):
     llm = ChatOpenAI(
@@ -1518,7 +1552,9 @@ def planner_forecast(state):
             """),
     ]
 
-    return {"messages": [llm.invoke(messages)]}
+    _ai = llm.invoke(messages)
+    usage_tracking.record_langchain(state.get("job_id"), _ai, "gpt-4.1-mini")
+    return {"messages": [_ai]}
 
 def planner_surface(state):
     llm = ChatOpenAI(
@@ -1622,7 +1658,9 @@ def planner_surface(state):
             """),
     ]
 
-    return {"messages": [llm.invoke(messages)]}
+    _ai = llm.invoke(messages)
+    usage_tracking.record_langchain(state.get("job_id"), _ai, "gpt-4.1-mini")
+    return {"messages": [_ai]}
 
 @tool
 async def twelve_data_time_series(
@@ -1635,25 +1673,163 @@ async def twelve_data_time_series(
     """
     start = time.time()
     URL = "https://api.twelvedata.com/time_series"
+    normalized_symbol = canonicalize_symbol(symbol) or str(symbol).strip().upper()
+    normalized_interval = normalize_twelve_data_interval(interval) or str(interval).strip()
 
     params = {
         "apikey": os.environ["TWELVE_DATA_API_KEY"],
-        "symbol": symbol,
-        "interval": interval,
+        "symbol": normalized_symbol,
+        "interval": normalized_interval,
         "outputsize": outputsize,
         "format": "JSON",
     }
 
     print("[MACRO_COMMENTARY]twelve_data_time_series")
+    logger.info(
+        "commentary.twelve_data.request symbol=%s interval=%s outputsize=%s",
+        normalized_symbol,
+        normalized_interval,
+        outputsize,
+    )
 
-    async with httpx.AsyncClient() as client:
-        r = await client.get(URL, params=params, timeout=30)
-        r.raise_for_status()
-        print(f"Twelve Data fetched {symbol} {interval} data.")
-        # print(r.json())
-        end = time.time()
-        print(f"Twelve Data API call completed in {end - start:.2f} seconds.")
-        return r.json()
+    attempts = 3
+    backoff_seconds = (0.0, 0.5, 1.0)
+
+    for attempt in range(1, attempts + 1):
+        try:
+            async with httpx.AsyncClient() as client:
+                r = await client.get(URL, params=params, timeout=30)
+
+            elapsed = time.time() - start
+            if r.status_code >= 500 and attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            if r.status_code == 429 and attempt < attempts:
+                # Twelve Data rate limit: back off and retry rather than degrade.
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            r.raise_for_status()
+
+            data = r.json()
+            provider_status = str(data.get("status", "")).lower()
+            if provider_status == "error" or data.get("code") is not None:
+                provider_code = str(data.get("code") or "").strip()
+                message_text = str(data.get("message") or "").lower()
+                is_transient = provider_code == "429" or "limit" in message_text or "rate" in message_text
+                if is_transient and attempt < attempts:
+                    # Transient provider throttling: back off and retry to keep data present.
+                    await asyncio.sleep(backoff_seconds[attempt])
+                    continue
+                logger.warning(
+                    "commentary.twelve_data.provider_error symbol=%s interval=%s payload=%s",
+                    normalized_symbol,
+                    normalized_interval,
+                    data,
+                )
+                return {
+                    "status": "error",
+                    "source": "twelve_data",
+                    "error_type": "provider_error",
+                    "message": data.get("message") or data.get("code") or "Twelve Data returned an error payload.",
+                    "requested": {
+                        "symbol": normalized_symbol,
+                        "interval": normalized_interval,
+                        "outputsize": outputsize,
+                    },
+                    "response": data,
+                    "elapsed_sec": round(elapsed, 2),
+                }
+
+            meta = data.setdefault("meta", {})
+            meta.setdefault("symbol", normalized_symbol)
+            meta.setdefault("interval", normalized_interval)
+            data["__trace__"] = {
+                "source": "twelve_data",
+                "requested_symbol": normalized_symbol,
+                "requested_interval": normalized_interval,
+                "outputsize": outputsize,
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "elapsed_sec": round(elapsed, 2),
+            }
+
+            print(f"Twelve Data fetched {normalized_symbol} {normalized_interval} data.")
+            print(f"Twelve Data API call completed in {elapsed:.2f} seconds.")
+            logger.info(
+                "commentary.twelve_data.response symbol=%s interval=%s elapsed=%.2f",
+                normalized_symbol,
+                normalized_interval,
+                elapsed,
+            )
+            return data
+
+        except httpx.TimeoutException as exc:
+            if attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            logger.warning(
+                "commentary.twelve_data.timeout symbol=%s interval=%s attempt=%s",
+                normalized_symbol,
+                normalized_interval,
+                attempt,
+            )
+            return {
+                "status": "error",
+                "source": "twelve_data",
+                "error_type": "timeout",
+                "message": str(exc),
+                "requested": {
+                    "symbol": normalized_symbol,
+                    "interval": normalized_interval,
+                    "outputsize": outputsize,
+                },
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code is not None and (status_code >= 500 or status_code == 429) and attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            logger.warning(
+                "commentary.twelve_data.http_error symbol=%s interval=%s status=%s",
+                normalized_symbol,
+                normalized_interval,
+                exc.response.status_code if exc.response else None,
+            )
+            return {
+                "status": "error",
+                "source": "twelve_data",
+                "error_type": "http_error",
+                "http_status": exc.response.status_code if exc.response else None,
+                "message": str(exc),
+                "requested": {
+                    "symbol": normalized_symbol,
+                    "interval": normalized_interval,
+                    "outputsize": outputsize,
+                },
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
+        except httpx.RequestError as exc:
+            if attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            logger.warning(
+                "commentary.twelve_data.network_error symbol=%s interval=%s error=%s",
+                normalized_symbol,
+                normalized_interval,
+                exc,
+            )
+            return {
+                "status": "error",
+                "source": "twelve_data",
+                "error_type": "network_error",
+                "message": str(exc),
+                "requested": {
+                    "symbol": normalized_symbol,
+                    "interval": normalized_interval,
+                    "outputsize": outputsize,
+                },
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
 
 def clean_json(text: str) -> str:
     """
@@ -1761,7 +1937,7 @@ def normalize_strategist_output(raw: Any) -> Dict[str, Any]:
     data.setdefault("request", {})
     data.setdefault("market_data", {})
     data.setdefault("base_report", "")
-    data.setdefault("fundamentals", {})
+    data.setdefault("fundamentals", [])
     data.setdefault("citations_news", [])
 
     content = data.get("content")
@@ -1778,6 +1954,148 @@ def normalize_strategist_output(raw: Any) -> Dict[str, Any]:
         data["content"] = str(content)
 
     return data
+
+def _finite_float(value: Any) -> Optional[float]:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+# Max accepted drift between a proposed entry and the verified live spot, by
+# execution timeframe. Wider horizons legitimately enter further from spot.
+_TRADE_ENTRY_TOLERANCE = {
+    "M5": 0.02, "M15": 0.02, "H1": 0.03, "H4": 0.05, "D1": 0.08, "W1": 0.12,
+}
+
+
+def validate_trade_plan(
+    content: Any,
+    *,
+    market_data: Any,
+    question: Optional[str] = None,
+    instrument: Optional[str] = None,
+) -> tuple[Any, Dict[str, Any]]:
+    """Deterministic institutional guard over the LLM trade output.
+
+    Contract-preserving: it only ever rewrites values already allowed by the
+    schema (``decision_summary.verdict`` / ``confidence_label``) and adds an
+    additive ``_validation`` block. It never raises and never calls an LLM, so
+    the nominal generation path keeps its exact latency and output shape. On any
+    structural surprise it returns the original content untouched.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return content, {"status": "skipped", "reason": "empty_content"}
+    try:
+        plan = json.loads(clean_json(content))
+    except Exception:
+        return content, {"status": "skipped", "reason": "unparseable_json"}
+    if not isinstance(plan, dict):
+        return content, {"status": "skipped", "reason": "not_object"}
+
+    setups = plan.get("setups")
+    if not isinstance(setups, list) or not setups:
+        return content, {"status": "skipped", "reason": "no_setups"}
+
+    try:
+        snapshot = build_market_data_snapshot(
+            market_data, question=question, explicit_instrument=instrument
+        )
+    except Exception:
+        snapshot = {"status": "error", "spot": None, "freshness": {"is_fresh": False}}
+    spot_fact = snapshot.get("spot") if isinstance(snapshot, dict) else None
+    spot_value = _finite_float(spot_fact.get("value")) if isinstance(spot_fact, dict) else None
+    spot_fresh = bool(snapshot.get("freshness", {}).get("is_fresh")) if isinstance(snapshot, dict) else False
+
+    issues: list[Dict[str, Any]] = []
+    for index, setup in enumerate(setups):
+        if not isinstance(setup, dict):
+            continue
+        direction = str(setup.get("direction", "")).lower()
+        entry = _finite_float(setup.get("entryPrice"))
+        stop = _finite_float(setup.get("stopLoss"))
+        tps = [_finite_float(tp) for tp in (setup.get("takeProfits") or [])]
+        tps = [tp for tp in tps if tp is not None]
+        timeframe = str(setup.get("timeframe", "")).upper()
+
+        # 1) Structural integrity — a violation here is a clear hallucination.
+        if entry is None or stop is None:
+            issues.append({"setup": index, "type": "missing_core_level", "severity": "hard"})
+            continue
+        if direction == "long":
+            if not (stop < entry):
+                issues.append({"setup": index, "type": "stop_wrong_side", "severity": "hard"})
+            if tps and not all(tp > entry for tp in tps):
+                issues.append({"setup": index, "type": "tp_wrong_side", "severity": "hard"})
+        elif direction == "short":
+            if not (stop > entry):
+                issues.append({"setup": index, "type": "stop_wrong_side", "severity": "hard"})
+            if tps and not all(tp < entry for tp in tps):
+                issues.append({"setup": index, "type": "tp_wrong_side", "severity": "hard"})
+
+        # 2) Entry vs verified live spot — only when we actually hold a fresh anchor.
+        if spot_value is not None and spot_fresh and spot_value > 0:
+            tolerance = _TRADE_ENTRY_TOLERANCE.get(timeframe, 0.08)
+            drift = abs(entry - spot_value) / spot_value
+            if drift > tolerance:
+                issues.append({
+                    "setup": index, "type": "entry_far_from_spot", "severity": "soft",
+                    "drift_pct": round(drift * 100, 2),
+                    "tolerance_pct": round(tolerance * 100, 2),
+                    "entry": entry, "spot": spot_value,
+                })
+
+    hard = [i for i in issues if i["severity"] == "hard"]
+    soft = [i for i in issues if i["severity"] == "soft"]
+
+    summary = plan.get("decision_summary")
+    changed = False
+    if isinstance(summary, dict):
+        if hard:
+            # A structurally broken setup must never be recommended. Downgrade
+            # within the schema's own enum — protective, never a contract break.
+            if summary.get("verdict") != "no_trade":
+                summary["verdict"] = "no_trade"
+            summary["confidence_label"] = "low"
+            note = "Automated risk check: trade levels failed structural validation; not recommended."
+            if note not in str(summary.get("user_message", "")):
+                summary["user_message"] = note
+            changed = True
+        elif soft and summary.get("verdict") == "recommended":
+            # Direction may be fine but levels drift materially from live spot.
+            summary["verdict"] = "cautious"
+            changed = True
+
+    validation = {
+        "status": "validated",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "spot_available": spot_value is not None,
+        "spot_fresh": spot_fresh,
+        "issues": issues,
+        "downgraded": changed,
+    }
+
+    # Schema-conformance observability: the rich InstitutionalTradePlan schema
+    # already exists; record whether the output actually satisfies it. This is
+    # additive (logged, never mutates a valid payload) so the output contract is
+    # untouched.
+    try:
+        trade_plan_parser.parse(json.dumps(plan))
+        validation["schema_conformant"] = True
+    except Exception as schema_error:
+        validation["schema_conformant"] = False
+        validation["schema_error"] = str(schema_error)[:200]
+
+    if not changed and not issues:
+        # Nothing to correct: keep the content byte-identical.
+        return content, validation
+
+    plan["_validation"] = validation
+    return json.dumps(plan, ensure_ascii=False), validation
+
 
 def generate_trade_agent(state: DirectionState) -> DirectionState:
     start = time.time()
@@ -2079,6 +2397,7 @@ Use this information to produce structured trade setups as per your system promp
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt)
         ])
+        usage_tracking.record_langchain(state.get("job_id"), resp, "gpt-4.1-mini")
 
     except Exception as e:
         error_reason = f"LLM invocation failed: {str(e)}"
@@ -2148,6 +2467,27 @@ Use this information to produce structured trade setups as per your system promp
 
     print("✅ Final agent output content received")
     # print("content:", content)
+
+    # Institutional guard: deterministically validate trade levels against the
+    # verified live Twelve Data snapshot before the plan leaves the system.
+    # Pure code, no LLM call → zero impact on the nominal generation latency.
+    try:
+        content, trade_validation = validate_trade_plan(
+            content,
+            market_data=state.get("market_data"),
+            question=state.get("question"),
+            instrument=state.get("instrument"),
+        )
+        logger.info(
+            "trade.validation issues=%s downgraded=%s spot_fresh=%s schema_ok=%s",
+            len(trade_validation.get("issues", [])),
+            trade_validation.get("downgraded"),
+            trade_validation.get("spot_fresh"),
+            trade_validation.get("schema_conformant"),
+        )
+    except Exception as guard_error:
+        logger.warning("trade.validation_failed error=%s", guard_error)
+
     st = supabase_update_job_status(state,{ "final_answer": content,
         "trade_setup": {json.dumps(state.get('forecast_data'))},
         "risk_surface": {json.dumps(state.get('surface_data'))}})
@@ -2167,14 +2507,31 @@ Use this information to produce structured trade setups as per your system promp
 
 def final_synthesis_agent(state: DirectionState) -> DirectionState:
     start = time.time()
+    commentary_context = build_commentary_context(
+        state.get("market_data"),
+        question=state.get("question"),
+        explicit_instrument=state.get("instrument"),
+        secondary_source=state.get("abcg_research") if USE_ABCG else None,
+    )
+    market_snapshot = commentary_context["market_snapshot"]
+    secondary_price_levels = commentary_context["secondary_levels"]
+    sanitized_articles = sanitize_secondary_source(state.get("articles"))
+
     if USE_ABCG:
-        partner = state.get("abcg_research")
+        partner = commentary_context["sanitized_secondary"]
         partner_txt = "" if not partner or (isinstance(partner, dict) and partner.get("status") == "disabled") else json.dumps(partner, ensure_ascii=False)
     else:
         partner_txt = ""
     
     print("[MACRO_COMMENTARY]final_synthesis_agent")
     print(f"[MACRO_COMMENTARY]final_synthesis_agent | economic_calendar_agent : {json.dumps(state.get('economic_calendar'), ensure_ascii=False)}")
+    logger.info(
+        "commentary.final_context snapshot_status=%s fresh=%s symbol_match=%s secondary_levels=%s",
+        market_snapshot.get("status"),
+        market_snapshot.get("freshness", {}).get("is_fresh"),
+        market_snapshot.get("symbol_match"),
+        len(secondary_price_levels),
+    )
 
     market = None
     resp: Optional[Any] = None
@@ -2192,7 +2549,7 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
                 "market_data": {},
                 "meta": meta,
                 "base_report": "",
-                "fundamentals": {},
+                "fundamentals": [],
                 "citations_news": [],
             },
             ensure_ascii=False,
@@ -2210,24 +2567,29 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
 
     system_prompt = f"""
 
-    Today’s date is: { today_iso } and You are a senior FX/macro strategist at a top-tier macro research firm with WEB BROWSING ENABLED.  
+    Today’s date is: { today_iso } and you are a senior FX/macro strategist producing a production-grade market commentary from runtime snapshots.
 
     Your mandate is THREE-FOLD in a SINGLE OUTPUT:  
 
-    1. **Market Data Collection**  
-        TOOL RESPONSE MESSAGE HISTORY:
+    1. **Verified Market Facts**  
+        AUTHORITATIVE MARKET SNAPSHOT:
         ---
-        {json.dumps(state.get("market_data"), ensure_ascii=False)}
+        {json.dumps(market_snapshot, ensure_ascii=False)}
         ---
 
-    ⚠️ Remember: **all this market data is contextual metadata. The only mandatory final output is the `content` field.**
+        SECONDARY NUMERIC LEVELS (NEVER LIVE SPOT):
+        ---
+        {json.dumps(secondary_price_levels, ensure_ascii=False)}
+        ---
+
+    ⚠️ The `content` field is the only mandatory client-facing output, but any price or market level in `content` must obey the numeric discipline below.
 
     2. **Strategist Report Construction (Weekly Outlook)**  
     - Use Partner institutional insights (ABCG RESEARCH) as foundation. Expand clearly.  
-    - Complement with contextual news discovered via Perplexity, but cite only the original publishers.  
+    - Complement with contextual news synthesis provided at runtime, but cite only the original publishers.  
     - **Tone must be institutional, structured, confident (Goldman Sachs / JPMorgan style).**  
     - **Content base** → Anchor in Partner Research. Expand clearly.  
-    - **News complement** → Enrich with news (discovered via Perplexity) but always cite only the original publishers.  
+    - **News complement** → Enrich with runtime news synthesis but always cite only the original publishers.  
 
     - Mandatory structure:  
 
@@ -2266,7 +2628,7 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
 
     3. **Fundamentals Enrichment**  
     - All macroeconomic fundamentals (releases, actual, consensus, previous, timestamps) must come exclusively from the Finnhub Economic Calendar API.  
-    - Perplexity or other news sources may only be used for qualitative context (commentary, sentiment), never for datapoints.
+    - News synthesis and partner research may only be used for qualitative context, never for live market datapoints.
     - Structured fundamentals objects must include: indicator, actual, consensus, previous, release timestamp, checked_at.
     - If an event is not present in Finnhub, set those structured fields to "Unavailable" (or empty where schema requires).
     - In the `content` narrative, NEVER display "Unavailable". Instead:
@@ -2306,9 +2668,18 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
     All strategist reasoning must align strictly with this snapshot, treating it as the ground truth of the economy at time T.  
     If any discrepancy arises between other sources and Finnhub, Finnhub always prevails.
 
+    ⚠️ Numeric Market Discipline (ABSOLUTE):
+    - Twelve Data is the sole source of truth for live/recent market data.
+    - A live/current/spot market price may be mentioned ONLY if it exists in AUTHORITATIVE MARKET SNAPSHOT with `level_type="spot"` and `verified=true`.
+    - If no verified spot fact exists, DO NOT mention a live/current/spot price at all.
+    - You may mention SECONDARY NUMERIC LEVELS only when they are explicitly labeled as `target`, `support`, `resistance`, or `scenario`.
+    - You must NEVER present a secondary level as a live/current/spot market price.
+    - You must NEVER invent, interpolate, round independently, or infer a price level outside the supplied AUTHORITATIVE MARKET SNAPSHOT and SECONDARY NUMERIC LEVELS.
+    - If you cannot verify a number, omit it.
+
     ## INPUTS
 
-    - Perplexity discovery: {state.get("articles")} 
+    - News synthesis (sanitized): {sanitized_articles}
     - Partner research: {partner_txt}
     - User query: { (state.get("question") or "").strip() }
     - Finnhub economic calendar : || {json.dumps(state.get("economic_calendar"), ensure_ascii=False)} ||
@@ -2331,6 +2702,9 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
     - News → ONLY original publishers.  
     - Ranges 3d/5d must always be computed locally from 1day data (never API calls).  
     - Missing sections or invalid JSON will invalidate your output.  
+
+    - NEVER describe a target/support/resistance/scenario level as if the market is currently trading there.
+    - NEVER write phrases such as "gold trades at X" or "the market is at X" unless X is the verified spot fact from the AUTHORITATIVE MARKET SNAPSHOT.
 
     Do not mention or reveal any third-party data vendors or platforms ( finnhub twelve, data, tradingview) when 
     attribution is needed, use generic phrasing while keeping the existing JSON structure unchanged 
@@ -2397,13 +2771,21 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
             stream=True,
             max_completion_tokens=65000,
             temperature=0.1,
-            top_p=0.95
+            top_p=0.95,
+            stream_options={"include_usage": True}
         )
 
         res = ""
+        _usage = None
         for chunk in stream:
-            # print(chunk.choices[0].delta.content or "", end="")
-            res += chunk.choices[0].delta.content or ""
+            _u = getattr(chunk, "usage", None)
+            if _u is not None:
+                _usage = _u
+            # The final usage-only chunk has empty choices — guard against it.
+            if getattr(chunk, "choices", None):
+                res += chunk.choices[0].delta.content or ""
+        if _usage is not None:
+            usage_tracking.record_usage_obj(state.get("job_id"), _usage, "gpt-oss-120b")
 
     except Exception as e:
         error_reason = f"LLM invocation failed: {str(e)}"
@@ -2487,7 +2869,18 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
                 raw_obj = res
 
             normalized = normalize_strategist_output(raw_obj)
-            parsed_obj = StrategistOutput.model_validate(normalized)
+            sanitized_payload, validation_trace = sanitize_commentary_payload(
+                normalized,
+                state=state,
+                market_snapshot=market_snapshot,
+                secondary_levels=secondary_price_levels,
+            )
+            logger.info(
+                "commentary.final_validation removed_mentions=%s fact_count=%s",
+                len(validation_trace.get("removed_mentions", [])),
+                validation_trace.get("fact_count"),
+            )
+            parsed_obj = StrategistOutput.model_validate(sanitized_payload)
             content = json.dumps(parsed_obj.model_dump(), ensure_ascii=False, indent=None)  # Serialize cleanly
 
             # print("********************* CONTENT **************************")
@@ -2916,9 +3309,10 @@ async def run_webhook(request: Request):
 
         start = time.time()
         body = await request.json()
-        job_id = body.get("job_id")
         if isinstance(body, str):
             body = json.loads(body)
+        routed_body = body.get("body") if isinstance(body.get("body"), dict) else body
+        job_id = body.get("job_id") or routed_body.get("job_id")
 
         state = {
             **body,
@@ -2935,13 +3329,41 @@ async def run_webhook(request: Request):
             "error": None
         }
 
+        # Begin best-effort per-request AI token-usage accounting (keyed by job_id).
+        usage_tracking.begin(job_id)
+
         # state = body
 
         # print("********************BODY********************")
         # print(body)
         # print("********************BODY********************")
 
-        if body.get("mode", "") == "trade_generation":
+        if "reports" in str(routed_body.get("type", "")).lower():
+            try:
+                report_result = await report_graph.ainvoke({"raw_request": body})
+                report_response = report_result.get("response")
+                if (
+                    not isinstance(report_response, dict)
+                    or report_response.get("message") != "SENT"
+                ):
+                    raise RuntimeError("Report graph returned an invalid response")
+                # Additive: attach AI usage if any was recorded for this job.
+                _usage = usage_tracking.finish(job_id)
+                if _usage and isinstance(report_response, dict):
+                    report_response.setdefault("model", _usage["model"])
+                    report_response.setdefault("usage", _usage["usage"])
+                return report_response
+            except Exception as report_error:
+                logger.exception("Report workflow failed")
+                return JSONResponse(
+                    status_code=500,
+                    content={
+                        "job_id": job_id,
+                        "message": "ERROR",
+                        "error": short_report_error(report_error),
+                    },
+                )
+        elif body.get("mode", "") == "trade_generation":
             result = await build_trade2_graph().ainvoke(state)
             raw = result["trade_generation_output"]
             # print("********************RISK_SURFACE********************")
@@ -2974,25 +3396,33 @@ async def run_webhook(request: Request):
 
         end = time.time()
         print(f"Total Lambda execution completed in {end - start:.2f} seconds.")
-        return {
+        response_payload = {
             "statusCode": 200,
             "headers": {"Content-Type": "application/json"},
-            "body": { 
-                "message" : { 
+            "body": {
+                "message" : {
                 "status" : "done",
                 "job_id" : job_id,
                 "message": {"content" : { "content": raw}} }
                 },
-            "message": { 
-                "message" : { 
+            "message": {
+                "message" : {
                 "status" : "done",
                 "job_id" : job_id,
                 "message": {"content" : { "content": raw  }} }
                 }
         }
+        # Additive: surface AI model + token usage at the top level for the edge
+        # proxies. Only present when usage was actually recorded for this job.
+        _usage = usage_tracking.finish(job_id)
+        if _usage:
+            response_payload["model"] = _usage["model"]
+            response_payload["usage"] = _usage["usage"]
+        return response_payload
 
     except Exception as e:
-        supabase_response = supabase_update_job_status(state,{ 
+        usage_tracking.discard(job_id)
+        supabase_response = supabase_update_job_status(state,{
             "job_id" : job_id,
             "message": {"content" : { "content": raw }} },
             "error"
