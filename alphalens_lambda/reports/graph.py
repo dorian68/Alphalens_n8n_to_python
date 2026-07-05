@@ -118,22 +118,29 @@ async def build_html_email(state: ReportState) -> dict[str, str]:
 
 
 async def send_email(state: ReportState) -> dict[str, str]:
-    await ResendReportService(get_report_settings()).send_html(
-        state.get("email"), state["email_html"]
-    )
-    return {"email_status": "SENT", "gmail_status": "SENT"}
+    # TEMPORARILY DISABLED (2026-07-05): Resend returns 403 Forbidden (key/domain
+    # issue), which failed every report job since ~June 27. Skip the email leg so
+    # report generation completes; the frontend renders output.base_report directly.
+    # Re-enable once the Resend account/domain is fixed.
+    # await ResendReportService(get_report_settings()).send_html(
+    #     state.get("email"), state["email_html"]
+    # )
+    # return {"email_status": "SENT", "gmail_status": "SENT"}
+    return {"email_status": "SKIPPED", "gmail_status": "SKIPPED"}
 
 
 def finalize_response(state: ReportState) -> dict[str, dict[str, Any]]:
-    if state.get("email_status") != "SENT":
-        raise RuntimeError("Email delivery did not complete")
+    # TEMPORARILY DISABLED (2026-07-05): email delivery is skipped (see send_email),
+    # so don't fail the whole report when it didn't go out.
+    # if state.get("email_status") != "SENT":
+    #     raise RuntimeError("Email delivery did not complete")
     return {
         "response": {
             "job_id": state.get("job_id"),
             "message": "SENT",
             "output": {"base_report": state["email_html"]},
             "report": {"message": state["message"]},
-            "gmail_status": "SENT",
+            "gmail_status": state.get("gmail_status", "SKIPPED"),
         }
     }
 
