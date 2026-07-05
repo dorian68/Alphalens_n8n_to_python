@@ -93,6 +93,9 @@ class ReportDataService:
                     "interval": interval,
                     "outputsize": 20,
                     "apikey": self.settings.twelve_data_api_key,
+                    # UTC timestamps so intraday bars aren't misread as future-dated
+                    # (see the same fix in app.py's twelve_data_time_series).
+                    "timezone": "UTC",
                 },
             )
             calendar_request = client.get(

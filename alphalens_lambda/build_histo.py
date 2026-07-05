@@ -95,7 +95,7 @@ if all_batches:
     print(f"Période couverte : {full_df.index.min()} → {full_df.index.max()}")
 else:
     print("Aucune donnée récupérée. Vérifie ta clé API, le symbole ou les dates.")
-# %%
+# %%1
 import pandas as pd
 
 trade_data_path = r"C:\Users\Labry\Documents\ALPHALENS_N8N_TO_PYTHON\alphalens_lambda\trade_data\trades_btc_usd_1h_2025-01-01_2026-01-10_forecast_live_local_engine_moderate_de1_20260224T131729Z.json"

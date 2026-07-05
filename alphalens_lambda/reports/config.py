@@ -29,9 +29,9 @@ def get_report_settings() -> ReportSettings:
             "REPORT_EMAIL_SUBJECT",
             "AlphaLens Research | Market Intelligence Report",
         ),
-        default_report_email=os.getenv(
-            "DEFAULT_REPORT_EMAIL", "dorian.labry@gmail.com"
-        ),
+        # No personal-address fallback: if a request carries no email, delivery is skipped
+        # rather than silently sending a client's report to a hardcoded personal inbox.
+        default_report_email=os.getenv("DEFAULT_REPORT_EMAIL", ""),
         cerebras_model=os.getenv("REPORT_CEREBRAS_MODEL", "gpt-oss-120b"),
         request_timeout_seconds=float(os.getenv("REQUEST_TIMEOUT_SECONDS", "30")),
     )

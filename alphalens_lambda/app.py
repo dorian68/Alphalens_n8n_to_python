@@ -32,12 +32,15 @@ from typing import Optional, Literal, Dict, Any
 import time
 import httpx
 from langchain_core.tools import tool
-try:
-    from alphalens_lambda.reports import report_graph
-    from alphalens_lambda.reports.formatting import short_error as short_report_error
-except ModuleNotFoundError:
-    from reports import report_graph
-    from reports.formatting import short_error as short_report_error
+from commentary_guardrails import (
+    build_commentary_context,
+    canonicalize_symbol,
+    normalize_twelve_data_interval,
+    sanitize_commentary_payload,
+    sanitize_secondary_source,
+)
+from reports import report_graph
+from reports.formatting import short_error as short_report_error
 
 
 load_dotenv()
@@ -51,11 +54,39 @@ SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 CEREBRAS_API_KEY = os.environ["CEREBRAS_API_KEY"]
 
+# Shared-secret gate for /run. DORMANT until RUN_API_SECRET is set in the environment:
+# when empty, requests pass through exactly as before (no regression). Once set here AND
+# sent by the Supabase edge proxies as the `x-alphalens-secret` header, /run rejects any
+# request without the matching secret. See run_webhook().
+import hmac as _hmac
+import re as _re
+RUN_API_SECRET = os.getenv("RUN_API_SECRET", "").strip()
+
+# Provider API keys travel as URL query params (Finnhub/TwelveData); httpx exception
+# strings embed the full URL. Scrub any secret-bearing query param before a message can
+# reach a client response, a log line, or an LLM prompt.
+def scrub_secrets(text: object) -> str:
+    s = str(text)
+    s = _re.sub(r"(?i)([?&](?:token|apikey|api_key|key|password|secret|access_token)=)[^&\s'\"]+", r"\1REDACTED", s)
+    s = _re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+", r"\1REDACTED", s)
+    return s
+
 # supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 test_variable = ""
 
-today_iso = datetime.now(timezone.utc).date().isoformat()
+# Dynamic "today": gunicorn workers live for days, so a value computed once at import
+# would freeze the date inside every prompt. This object re-evaluates on each str()/format(),
+# keeping all existing `{today_iso}` f-strings correct without touching them.
+class _DynamicToday:
+    def __str__(self) -> str:
+        return datetime.now(timezone.utc).date().isoformat()
+    def __format__(self, spec: str) -> str:
+        return format(str(self), spec)
+    def __repr__(self) -> str:
+        return str(self)
+
+today_iso = _DynamicToday()
 
 class FundamentalEvent(BaseModel):
     indicator: str
@@ -370,6 +401,8 @@ class DirectionState(TypedDict):
     forecast_data: Optional[Dict[str,Any]]
     market_data: Optional[Dict[str,Any]]
     surface_data: Optional[Dict[str,Any]]
+    market_snapshot: Optional[Dict[str, Any]]
+    secondary_price_levels: Optional[List[Dict[str, Any]]]
 
     # handle ai trade generation
     isTradeQueued: Optional[bool]
@@ -569,31 +602,35 @@ ARTICLES:
     res = ""
     error_reason = None
     try:
-        stream = client.chat.completions.create(
-            messages=[
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT_DATA_COLLECTION
-                },
-                            {
-                    "role": "user",
-                    "content": user_prompt
-                }
-            ],
-            model="gpt-oss-120b",
-            stream=True,
-            max_completion_tokens=65000,
-            temperature=0.1,
-            top_p=0.95
-        )
+        # Run the synchronous Cerebras stream in a worker thread so it never blocks the
+        # asyncio event loop (a blocked loop stalls the gunicorn heartbeat → worker kill).
+        def _collect_stream():
+            stream = client.chat.completions.create(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT_DATA_COLLECTION
+                    },
+                                {
+                        "role": "user",
+                        "content": user_prompt
+                    }
+                ],
+                model="gpt-oss-120b",
+                stream=True,
+                max_completion_tokens=65000,
+                temperature=0.1,
+                top_p=0.95
+            )
+            out = ""
+            for chunk in stream:
+                out += chunk.choices[0].delta.content or ""
+            return out
 
-        res = ""
-        for chunk in stream:
-            # print(chunk.choices[0].delta.content or "", end="")
-            res += chunk.choices[0].delta.content or ""
+        res = await asyncio.to_thread(_collect_stream)
 
     except Exception as e:
-        error_reason = f"LLM invocation failed: {str(e)}"
+        error_reason = f"LLM invocation failed: {scrub_secrets(e)}"
         print(f"[data_collection_llm_agent] Cerebras call failed: {error_reason}")
 
     end = time.time()
@@ -611,7 +648,7 @@ ARTICLES:
     }
 
 @tool
-async def forecast_aws_api(symbol: str,timeframe: str,horizons: List[str],trade_mode: Optional[str] = "forward") -> Dict[str, Any]:
+async def forecast_aws_api(symbol: str,timeframe: str,horizons: List[int],trade_mode: Optional[str] = "forward") -> Dict[str, Any]:
     """
 Call the AWS forecast API to generate trade ideas and forecasts.
 This tool NEVER raises: all errors are returned as structured output.
@@ -728,12 +765,18 @@ Correct for timeframe = "4h":
         # 3️⃣ HTTP-level errors
         # -----------------------------
         if response.status_code >= 400:
+            remote_payload = None
+            try:
+                remote_payload = response.json()
+            except Exception:
+                remote_payload = None
             return {
                 "status": "error",
                 "error_type": "http_error",
                 "http_status": response.status_code,
                 "message": "Forecast API returned an error",
                 "response_text": response.text,
+                "response_json": remote_payload,
                 "payload_sent": payload,
                 "elapsed_sec": round(elapsed, 2),
             }
@@ -772,7 +815,7 @@ Correct for timeframe = "4h":
         return {
             "status": "error",
             "error_type": "network_error",
-            "message": str(e),
+            "message": scrub_secrets(e),
             "payload_sent": payload,
         }
 
@@ -781,7 +824,7 @@ Correct for timeframe = "4h":
         return {
             "status": "error",
             "error_type": "unexpected_exception",
-            "message": str(e),
+            "message": scrub_secrets(e),
             "payload_sent": payload,
         }
 
@@ -893,7 +936,7 @@ async def surface_probability_aws_api(
         return {
             "status": "error",
             "error_type": "network_error",
-            "message": str(exc),
+            "message": scrub_secrets(exc),
             "payload_sent": payload,
         }
 
@@ -1643,25 +1686,159 @@ async def twelve_data_time_series(
     """
     start = time.time()
     URL = "https://api.twelvedata.com/time_series"
+    normalized_symbol = canonicalize_symbol(symbol) or str(symbol).strip().upper()
+    normalized_interval = normalize_twelve_data_interval(interval) or str(interval).strip()
 
     params = {
         "apikey": os.environ["TWELVE_DATA_API_KEY"],
-        "symbol": symbol,
-        "interval": interval,
+        "symbol": normalized_symbol,
+        "interval": normalized_interval,
         "outputsize": outputsize,
         "format": "JSON",
+        # Force UTC timestamps. Without this TwelveData returns intraday datetimes in the
+        # exchange's local timezone, which the freshness check (comparing against UTC now)
+        # read as "future_timestamp" → every fact marked unverified → the sanitizer stripped
+        # all price levels, gutting trade setups. Daily bars are date-only so were unaffected.
+        "timezone": "UTC",
     }
 
     print("[MACRO_COMMENTARY]twelve_data_time_series")
+    logger.info(
+        "commentary.twelve_data.request symbol=%s interval=%s outputsize=%s",
+        normalized_symbol,
+        normalized_interval,
+        outputsize,
+    )
 
-    async with httpx.AsyncClient() as client:
-        r = await client.get(URL, params=params, timeout=30)
-        r.raise_for_status()
-        print(f"Twelve Data fetched {symbol} {interval} data.")
-        # print(r.json())
-        end = time.time()
-        print(f"Twelve Data API call completed in {end - start:.2f} seconds.")
-        return r.json()
+    attempts = 3
+    backoff_seconds = (0.0, 0.5, 1.0)
+
+    for attempt in range(1, attempts + 1):
+        try:
+            async with httpx.AsyncClient() as client:
+                r = await client.get(URL, params=params, timeout=30)
+
+            elapsed = time.time() - start
+            if r.status_code >= 500 and attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            r.raise_for_status()
+
+            data = r.json()
+            provider_status = str(data.get("status", "")).lower()
+            if provider_status == "error" or data.get("code") is not None:
+                logger.warning(
+                    "commentary.twelve_data.provider_error symbol=%s interval=%s payload=%s",
+                    normalized_symbol,
+                    normalized_interval,
+                    data,
+                )
+                return {
+                    "status": "error",
+                    "source": "twelve_data",
+                    "error_type": "provider_error",
+                    "message": data.get("message") or data.get("code") or "Twelve Data returned an error payload.",
+                    "requested": {
+                        "symbol": normalized_symbol,
+                        "interval": normalized_interval,
+                        "outputsize": outputsize,
+                    },
+                    "response": data,
+                    "elapsed_sec": round(elapsed, 2),
+                }
+
+            meta = data.setdefault("meta", {})
+            meta.setdefault("symbol", normalized_symbol)
+            meta.setdefault("interval", normalized_interval)
+            # We requested timezone=UTC above, so make the freshness parser read the
+            # datetimes as UTC regardless of what the provider echoes for the exchange.
+            meta["exchange_timezone"] = "UTC"
+            data["__trace__"] = {
+                "source": "twelve_data",
+                "requested_symbol": normalized_symbol,
+                "requested_interval": normalized_interval,
+                "outputsize": outputsize,
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "elapsed_sec": round(elapsed, 2),
+            }
+
+            print(f"Twelve Data fetched {normalized_symbol} {normalized_interval} data.")
+            print(f"Twelve Data API call completed in {elapsed:.2f} seconds.")
+            logger.info(
+                "commentary.twelve_data.response symbol=%s interval=%s elapsed=%.2f",
+                normalized_symbol,
+                normalized_interval,
+                elapsed,
+            )
+            return data
+
+        except httpx.TimeoutException as exc:
+            if attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            logger.warning(
+                "commentary.twelve_data.timeout symbol=%s interval=%s attempt=%s",
+                normalized_symbol,
+                normalized_interval,
+                attempt,
+            )
+            return {
+                "status": "error",
+                "source": "twelve_data",
+                "error_type": "timeout",
+                "message": scrub_secrets(exc),
+                "requested": {
+                    "symbol": normalized_symbol,
+                    "interval": normalized_interval,
+                    "outputsize": outputsize,
+                },
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code >= 500 and attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            logger.warning(
+                "commentary.twelve_data.http_error symbol=%s interval=%s status=%s",
+                normalized_symbol,
+                normalized_interval,
+                exc.response.status_code if exc.response else None,
+            )
+            return {
+                "status": "error",
+                "source": "twelve_data",
+                "error_type": "http_error",
+                "http_status": exc.response.status_code if exc.response else None,
+                "message": scrub_secrets(exc),
+                "requested": {
+                    "symbol": normalized_symbol,
+                    "interval": normalized_interval,
+                    "outputsize": outputsize,
+                },
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
+        except httpx.RequestError as exc:
+            if attempt < attempts:
+                await asyncio.sleep(backoff_seconds[attempt])
+                continue
+            logger.warning(
+                "commentary.twelve_data.network_error symbol=%s interval=%s error=%s",
+                normalized_symbol,
+                normalized_interval,
+                exc,
+            )
+            return {
+                "status": "error",
+                "source": "twelve_data",
+                "error_type": "network_error",
+                "message": scrub_secrets(exc),
+                "requested": {
+                    "symbol": normalized_symbol,
+                    "interval": normalized_interval,
+                    "outputsize": outputsize,
+                },
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
 
 def clean_json(text: str) -> str:
     """
@@ -1769,7 +1946,7 @@ def normalize_strategist_output(raw: Any) -> Dict[str, Any]:
     data.setdefault("request", {})
     data.setdefault("market_data", {})
     data.setdefault("base_report", "")
-    data.setdefault("fundamentals", {})
+    data.setdefault("fundamentals", [])
     data.setdefault("citations_news", [])
 
     content = data.get("content")
@@ -2175,14 +2352,31 @@ Use this information to produce structured trade setups as per your system promp
 
 def final_synthesis_agent(state: DirectionState) -> DirectionState:
     start = time.time()
+    commentary_context = build_commentary_context(
+        state.get("market_data"),
+        question=state.get("question"),
+        explicit_instrument=state.get("instrument"),
+        secondary_source=state.get("abcg_research") if USE_ABCG else None,
+    )
+    market_snapshot = commentary_context["market_snapshot"]
+    secondary_price_levels = commentary_context["secondary_levels"]
+    sanitized_articles = sanitize_secondary_source(state.get("articles"))
+
     if USE_ABCG:
-        partner = state.get("abcg_research")
+        partner = commentary_context["sanitized_secondary"]
         partner_txt = "" if not partner or (isinstance(partner, dict) and partner.get("status") == "disabled") else json.dumps(partner, ensure_ascii=False)
     else:
         partner_txt = ""
     
     print("[MACRO_COMMENTARY]final_synthesis_agent")
     print(f"[MACRO_COMMENTARY]final_synthesis_agent | economic_calendar_agent : {json.dumps(state.get('economic_calendar'), ensure_ascii=False)}")
+    logger.info(
+        "commentary.final_context snapshot_status=%s fresh=%s symbol_match=%s secondary_levels=%s",
+        market_snapshot.get("status"),
+        market_snapshot.get("freshness", {}).get("is_fresh"),
+        market_snapshot.get("symbol_match"),
+        len(secondary_price_levels),
+    )
 
     market = None
     resp: Optional[Any] = None
@@ -2200,7 +2394,7 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
                 "market_data": {},
                 "meta": meta,
                 "base_report": "",
-                "fundamentals": {},
+                "fundamentals": [],
                 "citations_news": [],
             },
             ensure_ascii=False,
@@ -2218,24 +2412,29 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
 
     system_prompt = f"""
 
-    Today’s date is: { today_iso } and You are a senior FX/macro strategist at a top-tier macro research firm with WEB BROWSING ENABLED.  
+    Today’s date is: { today_iso } and you are a senior FX/macro strategist producing a production-grade market commentary from runtime snapshots.
 
     Your mandate is THREE-FOLD in a SINGLE OUTPUT:  
 
-    1. **Market Data Collection**  
-        TOOL RESPONSE MESSAGE HISTORY:
+    1. **Verified Market Facts**  
+        AUTHORITATIVE MARKET SNAPSHOT:
         ---
-        {json.dumps(state.get("market_data"), ensure_ascii=False)}
+        {json.dumps(market_snapshot, ensure_ascii=False)}
         ---
 
-    ⚠️ Remember: **all this market data is contextual metadata. The only mandatory final output is the `content` field.**
+        SECONDARY NUMERIC LEVELS (NEVER LIVE SPOT):
+        ---
+        {json.dumps(secondary_price_levels, ensure_ascii=False)}
+        ---
+
+    ⚠️ The `content` field is the only mandatory client-facing output, but any price or market level in `content` must obey the numeric discipline below.
 
     2. **Strategist Report Construction (Weekly Outlook)**  
     - Use Partner institutional insights (ABCG RESEARCH) as foundation. Expand clearly.  
-    - Complement with contextual news discovered via Perplexity, but cite only the original publishers.  
+    - Complement with contextual news synthesis provided at runtime, but cite only the original publishers.  
     - **Tone must be institutional, structured, confident (Goldman Sachs / JPMorgan style).**  
     - **Content base** → Anchor in Partner Research. Expand clearly.  
-    - **News complement** → Enrich with news (discovered via Perplexity) but always cite only the original publishers.  
+    - **News complement** → Enrich with runtime news synthesis but always cite only the original publishers.  
 
     - Mandatory structure:  
 
@@ -2274,7 +2473,7 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
 
     3. **Fundamentals Enrichment**  
     - All macroeconomic fundamentals (releases, actual, consensus, previous, timestamps) must come exclusively from the Finnhub Economic Calendar API.  
-    - Perplexity or other news sources may only be used for qualitative context (commentary, sentiment), never for datapoints.
+    - News synthesis and partner research may only be used for qualitative context, never for live market datapoints.
     - Structured fundamentals objects must include: indicator, actual, consensus, previous, release timestamp, checked_at.
     - If an event is not present in Finnhub, set those structured fields to "Unavailable" (or empty where schema requires).
     - In the `content` narrative, NEVER display "Unavailable". Instead:
@@ -2314,9 +2513,18 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
     All strategist reasoning must align strictly with this snapshot, treating it as the ground truth of the economy at time T.  
     If any discrepancy arises between other sources and Finnhub, Finnhub always prevails.
 
+    ⚠️ Numeric Market Discipline (ABSOLUTE):
+    - Twelve Data is the sole source of truth for live/recent market data.
+    - A live/current/spot market price may be mentioned ONLY if it exists in AUTHORITATIVE MARKET SNAPSHOT with `level_type="spot"` and `verified=true`.
+    - If no verified spot fact exists, DO NOT mention a live/current/spot price at all.
+    - You may mention SECONDARY NUMERIC LEVELS only when they are explicitly labeled as `target`, `support`, `resistance`, or `scenario`.
+    - You must NEVER present a secondary level as a live/current/spot market price.
+    - You must NEVER invent, interpolate, round independently, or infer a price level outside the supplied AUTHORITATIVE MARKET SNAPSHOT and SECONDARY NUMERIC LEVELS.
+    - If you cannot verify a number, omit it.
+
     ## INPUTS
 
-    - Perplexity discovery: {state.get("articles")} 
+    - News synthesis (sanitized): {sanitized_articles}
     - Partner research: {partner_txt}
     - User query: { (state.get("question") or "").strip() }
     - Finnhub economic calendar : || {json.dumps(state.get("economic_calendar"), ensure_ascii=False)} ||
@@ -2339,6 +2547,9 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
     - News → ONLY original publishers.  
     - Ranges 3d/5d must always be computed locally from 1day data (never API calls).  
     - Missing sections or invalid JSON will invalidate your output.  
+
+    - NEVER describe a target/support/resistance/scenario level as if the market is currently trading there.
+    - NEVER write phrases such as "gold trades at X" or "the market is at X" unless X is the verified spot fact from the AUTHORITATIVE MARKET SNAPSHOT.
 
     Do not mention or reveal any third-party data vendors or platforms ( finnhub twelve, data, tradingview) when 
     attribution is needed, use generic phrasing while keeping the existing JSON structure unchanged 
@@ -2390,6 +2601,8 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
     """
 
     try:
+        # This node is synchronous, so LangGraph already runs it in a worker thread under
+        # ainvoke — the blocking stream here does not stall the event loop.
         stream = client.chat.completions.create(
             messages=[
                 {
@@ -2414,7 +2627,7 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
             res += chunk.choices[0].delta.content or ""
 
     except Exception as e:
-        error_reason = f"LLM invocation failed: {str(e)}"
+        error_reason = f"LLM invocation failed: {scrub_secrets(e)}"
         print(f"[final_synthesis_agent] Cerebras call failed: {error_reason}")
 
     end = time.time()
@@ -2495,7 +2708,18 @@ def final_synthesis_agent(state: DirectionState) -> DirectionState:
                 raw_obj = res
 
             normalized = normalize_strategist_output(raw_obj)
-            parsed_obj = StrategistOutput.model_validate(normalized)
+            sanitized_payload, validation_trace = sanitize_commentary_payload(
+                normalized,
+                state=state,
+                market_snapshot=market_snapshot,
+                secondary_levels=secondary_price_levels,
+            )
+            logger.info(
+                "commentary.final_validation removed_mentions=%s fact_count=%s",
+                len(validation_trace.get("removed_mentions", [])),
+                validation_trace.get("fact_count"),
+            )
+            parsed_obj = StrategistOutput.model_validate(sanitized_payload)
             content = json.dumps(parsed_obj.model_dump(), ensure_ascii=False, indent=None)  # Serialize cleanly
 
             # print("********************* CONTENT **************************")
@@ -2666,7 +2890,7 @@ async def economic_calendar_agent(state: DirectionState) -> Dict[str, Any]:
                 "economic_events": "Unavailable",
                 "meta": {
                     "error": {
-                        "message": str(e),
+                        "message": scrub_secrets(e),
                         "checked_at": datetime.utcnow().isoformat(),
                         "source": FINNHUB_URL,
                     }
@@ -2919,13 +3143,26 @@ async def run_webhook(request: Request):
     """
     AWS Lambda entrypoint
     """
+    # Shared-secret gate (dormant unless RUN_API_SECRET is configured — see top of file).
+    if RUN_API_SECRET:
+        provided = request.headers.get("x-alphalens-secret", "")
+        if not _hmac.compare_digest(provided, RUN_API_SECRET):
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+
     raw = None
+    state = None
+    job_id = None
     try:
 
         start = time.time()
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "Request body must be valid JSON"})
         if isinstance(body, str):
             body = json.loads(body)
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "Request body must be a JSON object"})
         routed_body = body.get("body") if isinstance(body.get("body"), dict) else body
         job_id = body.get("job_id") or routed_body.get("job_id")
 
@@ -2967,7 +3204,7 @@ async def run_webhook(request: Request):
                     content={
                         "job_id": job_id,
                         "message": "ERROR",
-                        "error": short_report_error(report_error),
+                        "error": scrub_secrets(short_report_error(report_error)),
                     },
                 )
         elif body.get("mode", "") == "trade_generation":
@@ -3021,14 +3258,20 @@ async def run_webhook(request: Request):
         }
 
     except Exception as e:
-        supabase_response = supabase_update_job_status(state,{ 
-            "job_id" : job_id,
-            "message": {"content" : { "content": raw }} },
-            "error"
-            )
-        return {
-            "statusCode": 500,
-            "body": json.dumps({
-                "error": str(e)
-            })
-        }
+        # Only touch the job row if we actually got far enough to have one (guards a
+        # NameError when the body was malformed before `state`/`job_id` were assigned).
+        if state is not None and job_id is not None:
+            try:
+                supabase_update_job_status(state, {
+                    "job_id": job_id,
+                    "message": {"content": {"content": raw}},
+                }, "error")
+            except Exception:
+                logger.exception("Failed to mark job as error")
+        logger.exception("run_webhook failed")
+        # Real HTTP 500 (a bare dict would be serialised as HTTP 200), and never leak
+        # provider tokens embedded in exception URLs.
+        return JSONResponse(
+            status_code=500,
+            content={"error": scrub_secrets(e)},
+        )
